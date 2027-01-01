@@ -33,7 +33,8 @@ It is **unofficial** and not connected to NPV Tunnel's developers.
 - **Connects in one press.** The power button tests the servers and connects to the fastest.
 - **Skips dead servers.** After connecting, it checks that pages really load. If the server it picked is dead, it tries the next one.
 - **Keeps the file's secrets.** You see server names, never their addresses or keys, as the file's creator intended.
-- **Cleans up after itself.** Your proxy settings are put back when you disconnect or quit. After a crash, they are put back the next time you open the app.
+- **Covers the whole Mac.** Every app goes through the connection, including games and Terminal. If the connection drops, traffic waits instead of leaking out.
+- **Cleans up after itself.** Your network settings are put back when you disconnect or quit, and after a crash.
 
 ## Install
 
@@ -65,7 +66,7 @@ NPV Tunnel does not document its expiry and lock settings, so recognising them i
 ## Before you rely on it
 
 - **You are trusting whoever made the file.** The owner of a server can see which sites you visit, though not what you do on sites that use HTTPS. Only open files from people you trust.
-- **Some apps are not covered.** The app sets the Mac's system proxy. Browsers and most apps use it, but some games and command-line tools ignore it.
+- **macOS asks for your password.** Covering every app needs administrator rights, so macOS asks once each time you open the app. To do without it, turn off **Cover every app on this Mac** in the **⋮** menu. Then only browsers and other apps that follow the Mac's proxy settings are covered.
 
 The app has no ads, accounts or analytics. It contacts the servers in your file, YouTube to test whether a server works, and Cloudflare or CacheFly when you run a speed test. It remembers the last file you opened by keeping a copy on your Mac, still encrypted. **Forget this file** deletes that copy.
 
@@ -126,6 +127,7 @@ Run the tests with `go test ./...`.
 |---|---|
 | `internal/npvt` | Reads `.npvt` files and checks their expiry and locks |
 | `internal/core` | Runs [Xray-core](https://github.com/XTLS/Xray-core), which carries the traffic |
+| `internal/fulltunnel` | Sends the traffic of every app through the connection |
 | `internal/sysproxy` | Changes the macOS proxy settings and puts them back |
 | `internal/ui` | The window, built with [Fyne](https://fyne.io) |
 

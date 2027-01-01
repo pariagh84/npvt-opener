@@ -224,7 +224,7 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 func TestPowerConnectsToFastest(t *testing.T) {
 	a, started := newStubbed(t, 900, 120)
 	fyne.DoAndWait(a.onPower)
-	waitFor(t, "a checked connection", func() bool { return a.status.Text == "Working, 120 ms" })
+	waitFor(t, "a checked connection", func() bool { return a.status.Text == "Working, 120 ms"+a.coverage() })
 	if len(*started) != 1 || (*started)[0] != 1 || a.connected != 1 || a.view[0] != 1 || a.state.Text != "CONNECTED" {
 		t.Errorf("started %v, connected %d, view %v, state %q", *started, a.connected, a.view, a.state.Text)
 	}
@@ -237,7 +237,7 @@ func TestPowerConnectsToFastest(t *testing.T) {
 func TestPowerUsesSelection(t *testing.T) {
 	a, started := newStubbed(t, 900, 120)
 	fyne.DoAndWait(func() { a.list.Select(0); a.onPower() })
-	waitFor(t, "a checked connection", func() bool { return a.status.Text == "Working, 900 ms" })
+	waitFor(t, "a checked connection", func() bool { return a.status.Text == "Working, 900 ms"+a.coverage() })
 	if (*started)[0] != 0 {
 		t.Errorf("started %v, want the selected server 0", *started)
 	}
@@ -252,7 +252,7 @@ func TestDeadServer(t *testing.T) {
 		a.retries = 4
 		a.connectTo(0)
 	})
-	waitFor(t, "the next server", func() bool { return a.status.Text == "Working, 150 ms" })
+	waitFor(t, "the next server", func() bool { return a.status.Text == "Working, 150 ms"+a.coverage() })
 	if len(*started) != 2 || a.connected != 1 {
 		t.Errorf("started %v, connected %d", *started, a.connected)
 	}

@@ -16,6 +16,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	xcore "github.com/xtls/xray-core/core"
@@ -53,6 +54,26 @@ const speedBytes = 10 << 20
 var speedURLs = []string{
 	fmt.Sprintf("https://speed.cloudflare.com/__down?bytes=%d", speedBytes),
 	"http://cachefly.cachefly.net/10mb.test",
+}
+
+// outside changes a config so that its connections leave the Mac directly.
+var outside atomic.Pointer[func(cfg map[string]any)]
+
+// SetOutside is called while a tunnel covers the whole Mac: every connection to
+// a server, for the tunnel and for tests alike, then has to stay out of it. nil
+// ends this.
+func SetOutside(f func(cfg map[string]any)) {
+	if f == nil {
+		outside.Store(nil)
+		return
+	}
+	outside.Store(&f)
+}
+
+func keepOutside(cfg map[string]any) {
+	if f := outside.Load(); f != nil {
+		(*f)(cfg)
+	}
 }
 
 // proxyTransport returns an http.Transport whose connections are dialed through
@@ -116,6 +137,7 @@ func buildFullInstance(rawConfig []byte, extra map[string]any) (*xcore.Instance,
 	}
 	delete(cfg, "inbounds") // replaced by extra (or omitted for the probe)
 	maps.Copy(cfg, extra)
+	keepOutside(cfg)
 	cfgBytes, err := json.Marshal(cfg)
 	if err != nil {
 		return nil, err
@@ -219,9 +241,7 @@ func StartTunnel(outboundJSON []byte, socksPort int, fragment bool) (*Tunnel, er
 
 // StartTunnelFull is StartTunnel for a serverless config: it builds the tunnel
 // from the whole config (its own fragment/noise/routing) instead of wrapping a
-// single outbound. There is no proxy server, so no fragment flag. When iface is
-// non-empty (system TUN mode) the config's direct egress is bound to that NIC so
-// it skips the TUN; pass "" for local-proxy mode.
+// single outbound. There is no proxy server, so no fragment flag.
 func StartTunnelFull(rawConfig []byte, socksPort int) (*Tunnel, error) {
 	inst, err := buildFullInstance(rawConfig, tunnelExtra(socksPort))
 	if err != nil {

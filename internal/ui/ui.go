@@ -29,6 +29,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"npvtopener/internal/core"
+	"npvtopener/internal/fulltunnel"
 	"npvtopener/internal/model"
 	"npvtopener/internal/npvt"
 	"npvtopener/internal/sysproxy"
@@ -54,6 +55,7 @@ type App struct {
 	win     fyne.Window
 	dir     string
 	sys     *sysproxy.Manager
+	mac     *fulltunnel.Tunnel
 
 	rows      []row // in file order
 	view      []int // indices into rows, best first
@@ -89,8 +91,14 @@ var probe = core.ProbeFull
 
 // New builds the app, keeping its files in dir.
 func New(fa fyne.App, dir string) *App {
-	a := &App{fyneApp: fa, dir: dir, sys: sysproxy.New(dir), selected: -1, connected: -1}
-	a.start = func(config []byte) (*core.Tunnel, error) { return connect(config, a.sys) }
+	a := &App{fyneApp: fa, dir: dir, sys: sysproxy.New(dir), mac: newMac(dir), selected: -1, connected: -1}
+	a.start = func(config []byte) (*core.Tunnel, error) {
+		mac := a.mac
+		if !a.wholeMac() {
+			mac = nil
+		}
+		return connect(config, a.sys, mac)
+	}
 	fa.Settings().SetTheme(newLook())
 	a.win = fa.NewWindow("NPVT Opener")
 	a.win.Resize(fyne.NewSize(440, 800))
@@ -119,6 +127,7 @@ func Run() {
 	go func() {
 		<-sig
 		_ = a.sys.Restore()
+		a.mac.Close()
 		os.Exit(0)
 	}()
 
@@ -198,12 +207,15 @@ func (a *App) showMenu() {
 		return i
 	}
 	idle := a.task == ""
+	whole := item("Cover every app on this Mac", idle, a.toggleWholeMac)
+	whole.Checked = a.wholeMac()
 	menu := widget.NewPopUpMenu(fyne.NewMenu("",
 		item("Open .npvt file…", true, a.pickFile),
 		item("Paste config from clipboard", true, a.paste),
 		fyne.NewMenuItemSeparator(),
 		item("Speed test", idle && (a.selected >= 0 || a.connected >= 0), a.onSpeedTest),
 		item("Forget this file", idle && a.tunnel == nil && len(a.rows) > 0, a.forget),
+		whole,
 		fyne.NewMenuItemSeparator(),
 		item("About", true, a.showAbout)), a.win.Canvas())
 	pos := a.fyneApp.Driver().AbsolutePositionForObject(a.menuBtn)
@@ -212,7 +224,7 @@ func (a *App) showMenu() {
 
 func (a *App) showAbout() {
 	text := widget.NewLabel("Opens NPV Tunnel .npvt files on a Mac. Unofficial, and not connected to NPV Tunnel's developers.\n\n" +
-		"The person who made the file chose its servers, so only use files from people you trust. Apps that ignore the Mac's proxy settings are not covered.")
+		"The person who made the file chose its servers, so only use files from people you trust. Every app on this Mac is covered, which is why macOS asks for your password. You can turn that off in the menu; then only apps that follow the Mac's proxy settings are covered.")
 	text.Wrapping = fyne.TextWrapWord
 	link := func(text, raw string) fyne.CanvasObject {
 		u, _ := url.Parse(raw)
@@ -573,6 +585,8 @@ func (a *App) switchTo(target int) {
 
 func (a *App) disconnect() {
 	a.restoreProxy()
+	_ = a.mac.Down()
+	core.SetOutside(nil)
 	a.tunnel.Close()
 	a.tunnel, a.connected = nil, -1
 	close(a.stopClock)
@@ -584,6 +598,9 @@ func (a *App) connectTo(target int) {
 	_, title, _ := describe(srv)
 	a.begin("CONNECTING", nil)
 	a.status.SetText(shorten(title, 30))
+	if a.wholeMac() {
+		a.status.SetText("macOS may ask for your password, to cover every app.")
+	}
 	go func() {
 		t, err := a.start(srv.Config)
 		fyne.Do(func() {
@@ -596,6 +613,7 @@ func (a *App) connectTo(target int) {
 			a.tunnel, a.connected, a.selected = t, target, -1
 			a.connName, a.since = shorten(title, 24), time.Now()
 			a.runClock()
+			a.watchMac(t)
 			a.end()
 			a.verify(target, t)
 		})
@@ -640,7 +658,7 @@ func (a *App) verify(target int, t *core.Tunnel) {
 			}
 			if r.Verdict == model.VerdictOK {
 				a.retries = 0
-				a.status.SetText(fmt.Sprintf("Working, %d ms", r.PingMs))
+				a.status.SetText(fmt.Sprintf("Working, %d ms", r.PingMs) + a.coverage())
 				return
 			}
 			if next := a.view[0]; a.retries > 0 && a.task == "" && a.rows[next].ping >= 0 {
@@ -654,18 +672,85 @@ func (a *App) verify(target int, t *core.Tunnel) {
 	}()
 }
 
-// connect starts the local proxy and then points macOS at it.
-func connect(config []byte, sys *sysproxy.Manager) (*core.Tunnel, error) {
+// newMac covers the whole Mac, for apps that ignore the proxy settings.
+func newMac(dir string) *fulltunnel.Tunnel {
+	return &fulltunnel.Tunnel{Dir: dir,
+		Prompt: "NPVT Opener needs your Mac's password to cover every app. It is asked once, until you quit."}
+}
+
+const wholeMacKey = "wholeMac"
+
+func (a *App) wholeMac() bool { return a.fyneApp.Preferences().BoolWithFallback(wholeMacKey, true) }
+
+func (a *App) coverage() string {
+	if a.wholeMac() {
+		return ". Every app is covered."
+	}
+	return ". Some apps may not be covered."
+}
+
+// toggleWholeMac switches between covering every app and only setting the proxy.
+func (a *App) toggleWholeMac() {
+	a.fyneApp.Preferences().SetBool(wholeMacKey, !a.wholeMac())
+	if a.tunnel != nil {
+		a.switchTo(a.connected)
+	}
+}
+
+// watchMac ends the connection if the helper is stopped from outside, so that
+// the window never claims protection that is gone.
+func (a *App) watchMac(t *core.Tunnel) {
+	gone := a.mac.Gone()
+	if gone == nil || !a.wholeMac() {
+		return
+	}
+	stop := a.stopClock
+	go func() {
+		select {
+		case <-stop:
+		case <-gone:
+			fyne.Do(func() {
+				if a.tunnel == t {
+					a.disconnect()
+					a.status.SetText("The helper that covers every app stopped. Connect again.")
+				}
+			})
+		}
+	}()
+}
+
+// connect starts the local proxy and then sends the Mac's traffic to it: all of
+// it through mac, or only that of apps which follow the proxy settings when mac
+// is nil.
+func connect(config []byte, sys *sysproxy.Manager, mac *fulltunnel.Tunnel) (*core.Tunnel, error) {
 	port, err := freePortPair(firstPort)
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute) // time to type a password
+	defer cancel()
+	var way fulltunnel.Route
+	if mac != nil {
+		if way, err = mac.Route(); err != nil {
+			return nil, err
+		}
+		core.SetOutside(func(cfg map[string]any) { way.Bind(context.Background(), cfg) })
+	}
 	t, err := core.StartTunnelFull(config, port)
 	if err != nil {
+		core.SetOutside(nil)
 		// The detail can quote server settings, which must stay hidden.
 		return nil, errors.New("this server uses settings this app does not support")
 	}
-	if err := sys.Enable(t.SocksPort, t.HTTPPort); err != nil {
+	if mac == nil {
+		err = sys.Enable(t.SocksPort, t.HTTPPort)
+	} else if err = mac.Up(ctx, t.SocksPort, way, nil); err == nil {
+		if err = mac.Covers(); err != nil {
+			_ = mac.Down()
+		}
+	}
+	if err != nil {
+		core.SetOutside(nil)
 		t.Close()
 		return nil, err
 	}
@@ -703,6 +788,7 @@ func (a *App) shutdown() {
 		a.cancel()
 	}
 	_ = a.sys.Restore()
+	a.mac.Close()
 	if a.tunnel != nil {
 		a.tunnel.Close()
 		a.tunnel = nil

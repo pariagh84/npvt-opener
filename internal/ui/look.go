@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"image"
 	"image/color"
+	"math"
 	"time"
 
 	fyne "fyne.io/fyne/v2"
@@ -27,7 +29,7 @@ var (
 	colText   = rgb(0xE4EBE6)
 	colMuted  = rgb(0x93A098)
 	colAmber  = rgb(0xF2C14E)
-	colCyan   = rgb(0x78D5E0)
+	colHover  = rgb(0x1D2721)
 	colRed    = rgb(0xF07167)
 )
 
@@ -42,7 +44,9 @@ func (l look) Color(n fyne.ThemeColorName, _ fyne.ThemeVariant) color.Color {
 		return colBack
 	case theme.ColorNameForeground:
 		return colText
-	case theme.ColorNamePrimary:
+	case theme.ColorNameDisabled:
+		return colMuted // also the second line of a row
+	case theme.ColorNamePrimary, theme.ColorNameHyperlink:
 		return colGreen
 	case theme.ColorNameForegroundOnPrimary:
 		return colBack
@@ -61,64 +65,65 @@ func mono(text string, size float32, c color.Color, bold bool) *canvas.Text {
 	return t
 }
 
+func pad(top, bottom, left, right float32, o fyne.CanvasObject) *fyne.Container {
+	return container.New(layout.NewCustomPaddedLayout(top, bottom, left, right), o)
+}
+
 // --- tappable pieces --------------------------------------------------------
 
 // pressable is a clickable area around any content.
 type pressable struct {
 	widget.BaseWidget
-	content  fyne.CanvasObject
-	min      fyne.Size
-	onTap    func()
-	disabled bool
+	content fyne.CanvasObject
+	shade   *canvas.Rectangle
+	min     fyne.Size
+	onTap   func()
 }
 
-func newPressable(content fyne.CanvasObject, min fyne.Size, tap func()) *pressable {
-	p := &pressable{content: content, min: min, onTap: tap}
+func newPressable(content fyne.CanvasObject, min fyne.Size, radius float32, tap func()) *pressable {
+	p := &pressable{content: content, min: min, onTap: tap, shade: canvas.NewRectangle(color.Transparent)}
+	p.shade.CornerRadius = radius
 	p.ExtendBaseWidget(p)
 	return p
 }
 
-func (p *pressable) CreateRenderer() fyne.WidgetRenderer { return widget.NewSimpleRenderer(p.content) }
-func (p *pressable) MinSize() fyne.Size                  { return p.content.MinSize().Max(p.min) }
-func (p *pressable) Disabled() bool                      { return p.disabled }
+func (p *pressable) CreateRenderer() fyne.WidgetRenderer {
+	return widget.NewSimpleRenderer(container.NewStack(p.content, p.shade))
+}
+func (p *pressable) MinSize() fyne.Size { return p.content.MinSize().Max(p.min) }
 func (p *pressable) Tapped(*fyne.PointEvent) {
-	if !p.disabled && p.onTap != nil {
+	if p.onTap != nil {
 		p.onTap()
 	}
 }
-func (p *pressable) Cursor() desktop.Cursor {
-	if p.disabled {
-		return desktop.DefaultCursor
-	}
-	return desktop.PointerCursor
+func (p *pressable) Cursor() desktop.Cursor { return desktop.PointerCursor }
+func (p *pressable) paint(c color.Color)    { p.shade.FillColor = c; p.shade.Refresh() }
+func (p *pressable) MouseIn(*desktop.MouseEvent) {
+	p.paint(color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x18})
 }
+func (p *pressable) MouseMoved(*desktop.MouseEvent) {}
+func (p *pressable) MouseOut()                      { p.paint(color.Transparent) }
 
 func newIcon(res fyne.Resource, tap func()) *pressable {
-	img := canvas.NewImageFromResource(theme.NewColoredResource(res, theme.ColorNamePrimary))
+	img := canvas.NewImageFromResource(theme.NewThemedResource(res))
 	img.FillMode = canvas.ImageFillContain
-	img.SetMinSize(fyne.NewSquareSize(22))
-	return newPressable(container.NewCenter(img), fyne.NewSquareSize(44), tap)
+	img.SetMinSize(fyne.NewSquareSize(20))
+	return newPressable(container.NewCenter(img), fyne.NewSquareSize(36), 18, tap)
 }
 
-// textLink is a word that acts as a button.
-type textLink struct {
+// pill is a rounded text button.
+type pill struct {
 	*pressable
 	text *canvas.Text
 }
 
-func newTextLink(text string, tap func()) *textLink {
-	t := canvas.NewText(text, colCyan)
-	t.TextSize = 14
-	return &textLink{newPressable(container.NewCenter(t), fyne.NewSize(60, 28), tap), t}
-}
-
-func (l *textLink) setEnabled(on bool) {
-	l.disabled = !on
-	l.text.Color = colCyan
-	if !on {
-		l.text.Color = colLine
-	}
-	l.text.Refresh()
+func newPill(text string, size fyne.Size, fill, ink color.Color, tap func()) *pill {
+	bg := canvas.NewRectangle(fill)
+	bg.CornerRadius = size.Height / 2
+	t := canvas.NewText(text, ink)
+	t.TextSize = 13
+	t.TextStyle.Bold = true
+	return &pill{newPressable(container.NewStack(bg, pad(0, 0, 14, 14, container.NewCenter(t))), size, size.Height/2, tap), t}
 }
 
 // --- power dial -------------------------------------------------------------
@@ -137,6 +142,7 @@ const dialSize = 196
 type dial struct {
 	*pressable
 	state dialState
+	ready bool
 	arcs  []*canvas.Arc
 	base  []float32 // start angle of each ring arc
 	power *canvas.Arc
@@ -145,6 +151,7 @@ type dial struct {
 	inner *canvas.Circle
 	marks []*canvas.Line
 	spin  *fyne.Animation
+	done  *canvas.Arc // how much of the work is finished
 }
 
 func newDial(tap func()) *dial {
@@ -178,6 +185,7 @@ func newDial(tap func()) *dial {
 		d.arcs = append(d.arcs, arc(80, span[0], span[1], 0.94))
 		d.base = append(d.base, span[0])
 	}
+	d.done = arc(91, 0, 0, 0.95)
 	d.inner = ring(66, 2)
 	const c, e = 78, 20 // corner brackets
 	for _, s := range [][2]float32{{-1, -1}, {1, -1}, {-1, 1}, {1, 1}} {
@@ -189,7 +197,7 @@ func newDial(tap func()) *dial {
 	d.stem = line(0, -24, 0, -3, 4)
 
 	d.pressable = newPressable(container.New(layout.NewGridWrapLayout(fyne.NewSquareSize(dialSize)), box),
-		fyne.NewSquareSize(dialSize), tap)
+		fyne.NewSquareSize(dialSize), dialSize/2, tap)
 	d.spin = fyne.NewAnimation(3*time.Second, func(p float32) { d.turn(p * 360) })
 	d.spin.RepeatCount = fyne.AnimationRepeatForever
 	d.spin.Curve = fyne.AnimationLinear
@@ -204,8 +212,9 @@ func (d *dial) turn(deg float32) {
 	}
 }
 
-func (d *dial) set(s dialState, enabled bool) {
-	d.disabled = !enabled
+// set changes the state. ready dims the button while there is nothing to connect to.
+func (d *dial) set(s dialState, ready bool) {
+	d.ready = ready
 	if s != d.state {
 		if s == dialBusy {
 			d.spin.Start()
@@ -215,7 +224,16 @@ func (d *dial) set(s dialState, enabled bool) {
 		}
 		d.state = s
 	}
+	d.progress(0)
 	d.paint()
+}
+
+// progress shows a fraction from 0 to 1 on the rim.
+func (d *dial) progress(p float32) {
+	d.done.Hidden = p <= 0
+	d.done.StartAngle, d.done.EndAngle = 0, 360*min(1, p)
+	d.done.FillColor = colAmber
+	d.done.Refresh()
 }
 
 func (d *dial) paint() {
@@ -223,7 +241,7 @@ func (d *dial) paint() {
 	switch {
 	case d.state == dialBusy:
 		main = colAmber
-	case d.state == dialOff && d.disabled:
+	case d.state == dialOff && !d.ready:
 		main, soft = colDim, colLine
 	}
 	d.rim.StrokeColor = soft
@@ -254,36 +272,167 @@ func (d *dial) paint() {
 	d.stem.Refresh()
 }
 
-// --- cards ------------------------------------------------------------------
+// --- top panel --------------------------------------------------------------
 
-func newCard() *canvas.Rectangle {
-	r := canvas.NewRectangle(colCard)
-	r.StrokeColor = colLine
-	r.StrokeWidth = 1
-	r.CornerRadius = 4
-	return r
+const heroHeight = 330
+
+// heroLayout stretches the backdrop, centres the controls and puts the tools in
+// the top right corner.
+type heroLayout struct{}
+
+func (heroLayout) MinSize([]fyne.CanvasObject) fyne.Size { return fyne.NewSize(400, heroHeight) }
+func (heroLayout) Layout(o []fyne.CanvasObject, s fyne.Size) {
+	o[0].Resize(s)
+	o[1].Resize(s)
+	tools := o[2].MinSize()
+	o[2].Resize(tools)
+	o[2].Move(fyne.NewPos(s.Width-tools.Width-8, 8))
 }
 
+const dialTop = 14
+
+// newBackdrop draws a field of dots that lights up in rings around the dial,
+// brighter while *on is true.
+func newBackdrop(on *bool) *canvas.Raster {
+	var last image.Image
+	var lastOn bool
+	return canvas.NewRaster(func(w, h int) image.Image {
+		if last != nil && last.Bounds() == image.Rect(0, 0, w, h) && lastOn == *on {
+			return last
+		}
+		lastOn = *on
+		last = drawBackdrop(w, h, *on)
+		return last
+	})
+}
+
+func drawBackdrop(w, h int, on bool) image.Image {
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	scale := float64(h) / heroHeight
+	glow, dots := 0.55, 0.5
+	if on {
+		glow, dots = 1, 1
+	}
+	const step = 11.0
+	cx, cy := float64(w)/2/scale, float64(dialTop+dialSize/2)
+	mix := func(a, b uint8, t float64) uint8 { return uint8(float64(a) + (float64(b)-float64(a))*t) }
+	halo := rgb(0x14573A)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			px, py := float64(x)/scale, float64(y)/scale
+			d := math.Hypot(px-cx, py-cy)
+			fade := min(1, (heroHeight-py)/90) // meet the list without an edge
+			g := glow * 0.75 * fade * math.Exp(-d*d/(2*105*105))
+			c := color.NRGBA{mix(colBack.R, halo.R, g), mix(colBack.G, halo.G, g), mix(colBack.B, halo.B, g), 255}
+
+			// The nearest dot, measured from the centre so the field is symmetric.
+			gx, gy := cx+math.Round((px-cx)/step)*step, cy+math.Round((py-cy)/step)*step
+			r := math.Hypot(gx-cx, gy-cy)
+			wave := math.Pow(max(0, math.Cos((r-112)/46*2*math.Pi)), 2)
+			t := dots * fade * (0.1 + 0.75*wave*math.Exp(-max(0, r-112)/95))
+			t *= max(0, min(1, 1.6-math.Hypot(px-gx, py-gy))) // soft round dot
+			if r < 100 || gy > dialTop+dialSize && math.Abs(gx-cx) < 150 {
+				t = 0 // keep the dial and the text below it clear
+			}
+			img.SetNRGBA(x, y, color.NRGBA{mix(c.R, colGreen.R, t), mix(c.G, colGreen.G, t), mix(c.B, colGreen.B, t), 255})
+		}
+	}
+	return img
+}
+
+// --- server card ------------------------------------------------------------
+
+type signalLayout struct{}
+
+func (signalLayout) MinSize([]fyne.CanvasObject) fyne.Size { return fyne.NewSize(19, 16) }
+func (signalLayout) Layout(o []fyne.CanvasObject, s fyne.Size) {
+	for i, b := range o {
+		h := float32(4 + 4*i)
+		b.Resize(fyne.NewSize(4, h))
+		b.Move(fyne.NewPos(float32(i)*5, (s.Height+16)/2-h))
+	}
+}
+
+// serverCard is one server in the list. Its look is a pure function of these
+// fields, applied on every refresh.
 type serverCard struct {
 	widget.BaseWidget
-	card        *canvas.Rectangle
-	name        *widget.Label
-	proto, ping *canvas.Text
+	card      *canvas.Rectangle
+	flag      *canvas.Text
+	name, sub *widget.Label
+	signal    *fyne.Container
+	ping      *canvas.Text
+	connect   *pill
+	level     int
+	ink       color.Color
+	selected  bool
+	connected bool
+	hovered   bool
 }
 
 func newServerCard() *serverCard {
-	c := &serverCard{card: newCard(), name: widget.NewLabel(""), proto: mono("", 12, colMuted, false), ping: canvas.NewText("", colAmber)}
+	c := &serverCard{card: canvas.NewRectangle(colCard), flag: canvas.NewText("", colText),
+		name: widget.NewLabel(""), sub: widget.NewLabel(""), signal: container.New(signalLayout{}),
+		ping: canvas.NewText("", colMuted), ink: colMuted}
+	c.card.CornerRadius = 10
+	c.flag.TextSize = 25
+	c.name.TextStyle.Bold = true
 	c.name.Truncation = fyne.TextTruncateEllipsis
-	c.ping.TextSize = 12
+	c.sub.Truncation = fyne.TextTruncateEllipsis
+	c.sub.SizeName = theme.SizeNameCaptionText
+	c.sub.Importance = widget.LowImportance
+	for range 4 {
+		bar := canvas.NewRectangle(colLine)
+		bar.CornerRadius = 1.5
+		c.signal.Add(bar)
+	}
+	c.ping.TextSize = 13
 	c.ping.TextStyle.Bold = true
+	c.connect = newPill("Connect", fyne.NewSize(84, 30), colGreen, colBack, nil)
 	c.ExtendBaseWidget(c)
 	return c
 }
 
 func (c *serverCard) CreateRenderer() fyne.WidgetRenderer {
-	under := container.New(layout.NewCustomPaddedLayout(0, 10, theme.InnerPadding(), theme.InnerPadding()),
-		container.NewHBox(c.proto, layout.NewSpacer(), c.ping))
-	body := container.New(layout.NewCustomPaddedVBoxLayout(-4), c.name, under)
-	return widget.NewSimpleRenderer(container.New(layout.NewCustomPaddedLayout(2, 2, 0, 0),
-		container.NewStack(c.card, container.New(layout.NewCustomPaddedLayout(2, 0, 6, 6), body))))
+	words := container.New(layout.NewCustomPaddedVBoxLayout(-13), c.name, c.sub)
+	width := canvas.NewRectangle(color.Transparent)
+	width.SetMinSize(fyne.NewSize(44, 1))
+	right := container.NewHBox(container.NewCenter(c.signal), container.NewCenter(c.ping), pad(0, 0, 4, 0, container.NewCenter(c.connect)))
+	body := container.NewBorder(nil, nil, container.NewStack(width, container.NewCenter(c.flag)), pad(0, 0, 0, 10, right), words)
+	c.tint()
+	return &cardRenderer{widget.NewSimpleRenderer(pad(3, 3, 12, 12, container.NewStack(c.card, pad(2, 2, 4, 0, body)))), c}
 }
+
+type cardRenderer struct {
+	fyne.WidgetRenderer
+	card *serverCard
+}
+
+func (r *cardRenderer) Refresh() { r.card.tint(); r.WidgetRenderer.Refresh() }
+
+func (c *serverCard) tint() {
+	c.card.FillColor, c.card.StrokeColor, c.card.StrokeWidth = colCard, colLine, 1
+	if c.hovered {
+		c.card.FillColor = colHover
+	}
+	if c.connected {
+		c.card.FillColor = colActive
+	}
+	if c.connected || c.selected {
+		c.card.StrokeColor, c.card.StrokeWidth = colGreen, 2
+	}
+	c.ping.Color = c.ink
+	for i, o := range c.signal.Objects {
+		bar := o.(*canvas.Rectangle)
+		bar.FillColor = colLine
+		if i < c.level {
+			bar.FillColor = c.ink
+		}
+	}
+	c.signal.Hidden = c.level == 0
+	c.connect.Hidden = !c.selected || c.connected
+}
+
+func (c *serverCard) MouseIn(*desktop.MouseEvent)    { c.hovered = true; c.Refresh() }
+func (c *serverCard) MouseMoved(*desktop.MouseEvent) {}
+func (c *serverCard) MouseOut()                      { c.hovered = false; c.Refresh() }

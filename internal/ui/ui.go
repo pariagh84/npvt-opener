@@ -1,4 +1,4 @@
-// Package ui is the NPVT Opener window: open a file, test its servers, connect.
+// Package ui is the NPVT Opener window: open a file and connect to its best server.
 package ui
 
 import (
@@ -8,19 +8,22 @@ import (
 	"image/color"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
+	"sort"
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	fyne "fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
@@ -52,36 +55,51 @@ type App struct {
 	dir     string
 	sys     *sysproxy.Manager
 
-	rows      []row
-	selected  int
-	connected int
+	rows      []row // in file order
+	view      []int // indices into rows, best first
+	selected  int   // index into rows, or -1
+	connected int   // index into rows, or -1
 	tunnel    *core.Tunnel
-	busy      bool
-	cancel    context.CancelFunc
+	on        bool      // same as tunnel != nil; read by the backdrop
+	connName  string    // title of the connected server
+	since     time.Time // when it connected
+	stopClock chan struct{}
+	retries   int                // how many more servers to try if this one is dead
+	task      string             // what is running ("" = nothing), shown as the state
+	cancel    context.CancelFunc // stops the running task, if it can be stopped
 
-	list    *widget.List
-	title   *widget.Label
-	state   *canvas.Text
-	status  *widget.Label
-	empty   fyne.CanvasObject
-	addBtn  *pressable
-	testBtn *textLink
-	connBtn *dial
+	// start brings a tunnel up and points macOS at it; replaced in tests.
+	start func(config []byte) (*core.Tunnel, error)
+
+	backdrop *canvas.Raster
+	power    *dial
+	state    *canvas.Text  // one or two words: what is going on
+	status   *widget.Label // one sentence of detail
+	clock    *canvas.Text  // connected server and time
+	menuBtn  *pressable
+	title    *widget.Label // file name
+	testBtn  *pill
+	head     *fyne.Container
+	list     *widget.List
+	empty    fyne.CanvasObject
 }
+
+// probe tests one server; replaced in tests.
+var probe = core.ProbeFull
 
 // New builds the app, keeping its files in dir.
 func New(fa fyne.App, dir string) *App {
 	a := &App{fyneApp: fa, dir: dir, sys: sysproxy.New(dir), selected: -1, connected: -1}
+	a.start = func(config []byte) (*core.Tunnel, error) { return connect(config, a.sys) }
 	fa.Settings().SetTheme(newLook())
 	a.win = fa.NewWindow("NPVT Opener")
-	a.win.Resize(fyne.NewSize(430, 760))
+	a.win.Resize(fyne.NewSize(440, 800))
 	a.win.SetContent(a.build())
 	a.win.SetOnDropped(func(_ fyne.Position, uris []fyne.URI) {
 		if len(uris) > 0 {
 			a.openPath(uris[0].Path())
 		}
 	})
-	a.status.SetText("Open an .npvt file to begin.")
 	a.refresh()
 	return a
 }
@@ -118,36 +136,51 @@ func Run() {
 }
 
 func (a *App) build() fyne.CanvasObject {
-	head := container.NewVBox(
-		container.NewCenter(mono("N P V T   O P E N E R", 17, colGreen, true)),
-		container.NewCenter(mono("unofficial", 11, colMuted, false)))
-	a.addBtn = newIcon(theme.ContentAddIcon(), a.showAdd)
-	header := container.NewStack(head, container.NewHBox(layout.NewSpacer(), a.addBtn))
-
-	a.connBtn = newDial(a.onConnect)
-	a.state = mono("", 15, colGreen, true)
-	a.status = widget.NewLabel("")
+	// Top panel: the power dial and what is going on.
+	a.backdrop = newBackdrop(&a.on)
+	a.power = newDial(a.onPower)
+	a.state, a.clock = mono("", 17, colText, true), mono("", 12, colMuted, false)
+	a.state.Alignment, a.clock.Alignment = fyne.TextAlignCenter, fyne.TextAlignCenter
+	a.status = widget.NewLabelWithStyle("Open an .npvt file to begin.", fyne.TextAlignCenter, fyne.TextStyle{})
 	a.status.Wrapping = fyne.TextWrapWord
-	statusCard := container.NewStack(newCard(), container.New(layout.NewCustomPaddedLayout(12, 4, 8, 8),
-		container.New(layout.NewCustomPaddedVBoxLayout(0),
-			container.New(layout.NewCustomPaddedLayout(0, 0, theme.InnerPadding(), 0), a.state), a.status)))
+	controls := pad(dialTop, 0, 30, 30, container.New(layout.NewCustomPaddedVBoxLayout(0),
+		container.NewCenter(a.power), pad(8, 0, 0, 0, a.state), a.status, a.clock))
+	a.menuBtn = newIcon(theme.MoreVerticalIcon(), a.showMenu)
+	hero := container.New(heroLayout{}, a.backdrop, controls, container.NewHBox(newIcon(theme.FolderOpenIcon(), a.pickFile), a.menuBtn))
 
-	a.title = widget.NewLabelWithStyle("No file open", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	// List header: the open file, and the button that tests it.
+	a.title = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	a.title.Truncation = fyne.TextTruncateEllipsis
-	a.testBtn = newTextLink("Ping all", a.onTest)
-	listHead := container.NewBorder(nil, nil, nil, a.testBtn, a.title)
+	a.testBtn = newPill("Test all", fyne.NewSize(92, 32), colLine, colText, a.onTest)
+	a.head = pad(4, 6, 8, 12, container.NewBorder(nil, nil, nil, container.NewCenter(a.testBtn), a.title))
 
-	a.list = widget.NewList(func() int { return len(a.rows) }, func() fyne.CanvasObject { return newServerCard() }, a.rowUpdate)
+	a.list = widget.NewList(func() int { return len(a.view) }, func() fyne.CanvasObject { return newServerCard() }, a.rowUpdate)
 	a.list.HideSeparators = true
-	a.list.OnSelected = func(id widget.ListItemID) { a.selected = id; a.refresh() }
-	drop := newPressable(container.NewStack(newCard(), container.NewCenter(container.NewVBox(
-		container.NewCenter(mono("Drop an .npvt file here", 14, colText, false)),
-		container.NewCenter(mono("or click to choose one", 12, colMuted, false))))), fyne.NewSize(200, 110), a.pickFile)
-	a.empty = container.NewVBox(drop)
+	a.list.OnSelected = func(id widget.ListItemID) {
+		// The selection is ours (a.selected): the list tracks row numbers, which
+		// change whenever results re-sort it.
+		a.list.Unselect(id)
+		if id >= 0 && id < len(a.view) {
+			a.pick(a.view[id])
+		}
+	}
 
-	top := container.NewVBox(header, container.NewCenter(a.connBtn), statusCard, listHead)
-	return container.New(layout.NewCustomPaddedLayout(10, 10, 12, 12),
-		container.NewBorder(top, nil, nil, nil, container.NewStack(a.list, a.empty)))
+	frame := canvas.NewRectangle(colCard)
+	frame.CornerRadius, frame.StrokeWidth, frame.StrokeColor = 14, 1, colLine
+	icon := canvas.NewImageFromResource(theme.NewColoredResource(theme.FolderOpenIcon(), theme.ColorNamePrimary))
+	icon.FillMode = canvas.ImageFillContain
+	icon.SetMinSize(fyne.NewSquareSize(34))
+	big, small := canvas.NewText("Drop an .npvt file here", colText), canvas.NewText("or click to choose one", colMuted)
+	big.TextSize, big.TextStyle.Bold, big.Alignment = 16, true, fyne.TextAlignCenter
+	small.TextSize, small.Alignment = 13, fyne.TextAlignCenter
+	a.empty = container.NewVBox(pad(20, 0, 24, 24, newPressable(container.NewStack(frame,
+		container.NewCenter(container.NewVBox(icon, big, small))), fyne.NewSize(200, 190), 14, a.pickFile)))
+
+	c := a.win.Canvas()
+	c.AddShortcut(&fyne.ShortcutPaste{}, func(fyne.Shortcut) { a.paste() })
+	c.AddShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyO, Modifier: fyne.KeyModifierShortcutDefault}, func(fyne.Shortcut) { a.pickFile() })
+	return pad(-4, -4, -4, -4, container.NewBorder(container.New(layout.NewCustomPaddedVBoxLayout(0), hero, a.head),
+		nil, nil, nil, container.NewStack(a.list, a.empty)))
 }
 
 func (a *App) pickFile() {
@@ -158,66 +191,152 @@ func (a *App) pickFile() {
 
 func (a *App) paste() { a.load([]byte(a.fyneApp.Clipboard().Content()), "Pasted config", true) }
 
-func (a *App) showAdd() {
+func (a *App) showMenu() {
+	item := func(text string, enabled bool, do func()) *fyne.MenuItem {
+		i := fyne.NewMenuItem(text, do)
+		i.Disabled = !enabled
+		return i
+	}
+	idle := a.task == ""
 	menu := widget.NewPopUpMenu(fyne.NewMenu("",
-		fyne.NewMenuItem("Open .npvt file…", a.pickFile),
-		fyne.NewMenuItem("Paste from clipboard", a.paste)), a.win.Canvas())
-	pos := a.fyneApp.Driver().AbsolutePositionForObject(a.addBtn)
-	menu.ShowAtPosition(fyne.NewPos(pos.X+a.addBtn.Size().Width-menu.MinSize().Width, pos.Y+a.addBtn.Size().Height))
+		item("Open .npvt file…", true, a.pickFile),
+		item("Paste config from clipboard", true, a.paste),
+		fyne.NewMenuItemSeparator(),
+		item("Speed test", idle && (a.selected >= 0 || a.connected >= 0), a.onSpeedTest),
+		item("Forget this file", idle && a.tunnel == nil && len(a.rows) > 0, a.forget),
+		fyne.NewMenuItemSeparator(),
+		item("About", true, a.showAbout)), a.win.Canvas())
+	pos := a.fyneApp.Driver().AbsolutePositionForObject(a.menuBtn)
+	menu.ShowAtPosition(fyne.NewPos(a.win.Canvas().Size().Width-menu.MinSize().Width-8, pos.Y+a.menuBtn.Size().Height))
+}
+
+func (a *App) showAbout() {
+	text := widget.NewLabel("Opens NPV Tunnel .npvt files on a Mac. Unofficial, and not connected to NPV Tunnel's developers.\n\n" +
+		"The person who made the file chose its servers, so only use files from people you trust. Apps that ignore the Mac's proxy settings are not covered.")
+	text.Wrapping = fyne.TextWrapWord
+	link := func(text, raw string) fyne.CanvasObject {
+		u, _ := url.Parse(raw)
+		return widget.NewHyperlink(text, u)
+	}
+	d := dialog.NewCustom("About NPVT Opener", "Close", container.NewVBox(text,
+		link("Source code (AGPL-3.0)", "https://github.com/pariagh84/npvt-opener"),
+		link("File reader: Pantegnos", "https://github.com/FrontierTM/Pantegnos")), a.win)
+	d.Resize(fyne.NewSize(380, 340))
+	d.Show()
+}
+
+func (a *App) pick(i int) {
+	a.selected = i
+	if a.tunnel == nil && a.task == "" {
+		_, title, _ := describe(a.rows[i].Server)
+		a.status.SetText("Press the power button to use " + shorten(title, 24) + ".")
+	}
+	a.list.Refresh()
 }
 
 func (a *App) rowUpdate(id widget.ListItemID, obj fyne.CanvasObject) {
-	if id < 0 || id >= len(a.rows) {
+	if id < 0 || id >= len(a.view) {
 		return
 	}
-	r, c := a.rows[id], obj.(*serverCard)
-	c.name.SetText(r.Name)
-	c.proto.Text = strings.ToLower(r.Protocol)
-	c.ping.Text, c.ping.Color = pingText(r)
-	c.card.FillColor, c.card.StrokeColor, c.card.StrokeWidth = colCard, colLine, 1
-	if id == a.selected {
-		c.card.StrokeColor, c.card.StrokeWidth = colGreen, 2
+	i, c := a.view[id], obj.(*serverCard)
+	r := a.rows[i]
+	flag, title, sub := describe(r.Server)
+	c.flag.Text = flag
+	c.name.SetText(title)
+	c.sub.SetText(sub)
+	text, level, tone := quality(r.ping, r.verdict)
+	c.ping.Text, c.level = text, level
+	c.ink = []color.Color{colGreen, colAmber, colRed, colMuted}[tone]
+	c.selected, c.connected = i == a.selected, i == a.connected
+	if c.connected {
+		c.ping.Text, c.ink = "Connected", colGreen
 	}
-	if id == a.connected {
-		c.card.FillColor = colActive
+	c.connect.text.Text = "Connect"
+	if a.tunnel != nil {
+		c.connect.text.Text = "Switch"
 	}
+	c.connect.onTap = func() { a.switchTo(i) }
 	c.Refresh()
 }
 
-func pingText(r row) (string, color.Color) {
-	switch {
-	case r.verdict == model.VerdictUntested:
-		return "", colMuted
-	case r.ping >= 0:
-		return fmt.Sprintf("Ping %dms", r.ping), colAmber
-	case r.verdict == model.VerdictProxyError:
-		return "not supported", colRed
-	default:
-		return "no reply", colRed
+// sortView orders the list: working servers by speed, then untested, then failed.
+func (a *App) sortView() {
+	rank := func(r row) int {
+		switch {
+		case r.ping >= 0:
+			return 0
+		case r.verdict == model.VerdictUntested:
+			return 1
+		}
+		return 2
 	}
+	a.view = a.view[:0]
+	for i := range a.rows {
+		a.view = append(a.view, i)
+	}
+	sort.SliceStable(a.view, func(i, j int) bool {
+		x, y := a.rows[a.view[i]], a.rows[a.view[j]]
+		if rank(x) != rank(y) {
+			return rank(x) < rank(y)
+		}
+		return x.ping >= 0 && x.ping < y.ping
+	})
+	a.list.Refresh()
 }
 
-// refresh syncs the buttons and placeholders with the state.
+// refresh brings every control in line with the app's state.
 func (a *App) refresh() {
-	if len(a.rows) == 0 {
-		a.empty.Show()
-	} else {
-		a.empty.Hide()
+	if on := a.tunnel != nil; on != a.on {
+		a.on = on
+		a.backdrop.Refresh()
 	}
-	a.testBtn.setEnabled(len(a.rows) > 0 && !a.busy && a.tunnel == nil)
 	switch {
-	case a.tunnel != nil:
+	case a.task != "":
+		a.state.Text, a.state.Color = a.task, colAmber
+		a.power.set(dialBusy, true)
+	case a.on:
 		a.state.Text, a.state.Color = "CONNECTED", colGreen
-		a.connBtn.set(dialOn, true)
-	case a.busy:
-		a.state.Text, a.state.Color = "WORKING", colAmber
-		a.connBtn.set(dialBusy, false)
+		a.power.set(dialOn, true)
 	default:
-		a.state.Text, a.state.Color = "NOT CONNECTED", colMuted
-		a.connBtn.set(dialOff, a.selected >= 0)
+		a.state.Text, a.state.Color = "NOT CONNECTED", colText
+		a.power.set(dialOff, len(a.rows) > 0)
 	}
 	a.state.Refresh()
-	a.list.Refresh()
+	a.updateClock()
+	a.testBtn.text.Text = "Test all"
+	if a.cancel != nil {
+		a.testBtn.text.Text = "Stop"
+	}
+	a.testBtn.Refresh()
+	a.empty.(*fyne.Container).Hidden = len(a.rows) > 0
+	a.head.Hidden = len(a.rows) == 0
+	a.empty.Refresh()
+	a.head.Refresh()
+	a.sortView()
+}
+
+// updateClock shows the connected server and for how long it has been up.
+func (a *App) updateClock() {
+	a.clock.Text = "" // keeps its space, so the dial does not move
+	if a.tunnel != nil {
+		s := int(time.Since(a.since).Seconds())
+		a.clock.Text = fmt.Sprintf("%s · %d:%02d", a.connName, s/60, s%60)
+		if s >= 3600 {
+			a.clock.Text = fmt.Sprintf("%s · %d:%02d:%02d", a.connName, s/3600, s/60%60, s%60)
+		}
+	}
+	a.clock.Refresh()
+}
+
+// begin marks a task as running. cancel may be nil if it cannot be stopped.
+func (a *App) begin(task string, cancel context.CancelFunc) {
+	a.task, a.cancel = task, cancel
+	a.refresh()
+}
+
+func (a *App) end() {
+	a.task, a.cancel = "", nil
+	a.refresh()
 }
 
 // --- opening ----------------------------------------------------------------
@@ -236,8 +355,8 @@ func (a *App) openPath(path string) {
 }
 
 func (a *App) load(raw []byte, name string, save bool) {
-	if a.tunnel != nil || a.busy {
-		a.fail(errors.New("disconnect or wait for the test to finish before opening another file"))
+	if a.tunnel != nil || a.task != "" {
+		a.fail(errors.New("disconnect first, then open the other file"))
 		return
 	}
 	f, err := npvt.Open(raw, time.Now())
@@ -252,17 +371,13 @@ func (a *App) load(raw []byte, name string, save bool) {
 		a.rows = append(a.rows, row{Server: s, ping: model.PingUntested})
 	}
 	a.selected, a.connected = -1, -1
-	a.list.UnselectAll()
 	a.title.SetText(name)
+	msg := fmt.Sprintf("%d servers. Press the button to connect.", len(a.rows))
 	if len(a.rows) == 1 {
-		a.list.Select(0)
-	}
-	msg := fmt.Sprintf("%d servers. Click Ping all, then press the power button.", len(a.rows))
-	if len(a.rows) == 1 {
-		msg = "1 server. Press the power button to connect."
+		msg = "1 server. Press the button to connect."
 	}
 	if f.Unsupported > 0 {
-		msg += fmt.Sprintf(" %d other entries (such as SSH) are not supported.", f.Unsupported)
+		msg += fmt.Sprintf(" %d more can't be used here (such as SSH).", f.Unsupported)
 	}
 	a.status.SetText(msg)
 	if save {
@@ -274,96 +389,267 @@ func (a *App) load(raw []byte, name string, save bool) {
 	a.refresh()
 }
 
-func (a *App) fail(err error) { dialog.ShowError(err, a.win) }
+// forget clears the list and deletes the saved copy of the file.
+func (a *App) forget() {
+	if err := os.Remove(filepath.Join(a.dir, savedName)); err != nil && !os.IsNotExist(err) {
+		a.fail(err)
+		return
+	}
+	a.rows, a.selected = nil, -1
+	a.status.SetText("Open an .npvt file to begin.")
+	a.refresh()
+}
+
+func (a *App) fail(err error) {
+	msg := []rune(err.Error())
+	msg[0] = unicode.ToUpper(msg[0])
+	dialog.ShowInformation("Couldn't do that", string(msg)+".", a.win)
+}
 
 // --- testing ----------------------------------------------------------------
 
+// onTest is the Test all button, which doubles as Stop.
 func (a *App) onTest() {
-	ctx, cancel := context.WithCancel(context.Background())
-	a.cancel, a.busy = cancel, true
-	for i := range a.rows {
-		a.rows[i].ping, a.rows[i].verdict = model.PingUntested, model.VerdictUntested
+	if a.cancel != nil {
+		a.cancel()
+		return
 	}
-	a.refresh()
-	a.status.SetText("Testing servers…")
+	if a.task != "" {
+		return
+	}
+	a.runTest(0, func(int) {
+		working := 0
+		for _, r := range a.rows {
+			if r.ping >= 0 {
+				working++
+			}
+		}
+		a.status.SetText(fmt.Sprintf("%d of %s working.", working, plural(len(a.rows), "server")))
+	})
+}
+
+// runTest probes the servers, stopping early once want of them work (0 = test
+// them all), then calls next with the fastest that passed, or -1. next is not
+// called if the user stopped the test.
+func (a *App) runTest(want int, next func(best int)) {
+	ctx, cancel := context.WithCancel(context.Background())
+	a.begin("TESTING", cancel)
+	a.status.SetText("Looking for the fastest server…")
+	order := append([]int(nil), a.view...) // best known first
 	configs := make([][]byte, len(a.rows))
 	for i, r := range a.rows {
 		configs[i] = r.Config
 	}
+	done, good, best, enough := 0, 0, -1, false
 	go func() {
 		jobs := make(chan int)
 		var wg sync.WaitGroup
-		for range min(testWorkers, len(configs)) {
+		for range min(testWorkers, len(order)) {
 			wg.Go(func() {
 				for i := range jobs {
-					res := core.ProbeFull(ctx, configs[i], testTimeout)
+					res := probe(ctx, configs[i], testTimeout)
+					cut := ctx.Err() != nil
 					fyne.Do(func() {
+						if cut && res.Verdict != model.VerdictOK {
+							return // interrupted, which says nothing about the server
+						}
 						a.rows[i].ping, a.rows[i].verdict = res.PingMs, res.Verdict
-						a.list.RefreshItem(i)
+						done++
+						if res.Verdict == model.VerdictOK {
+							good++
+							if best < 0 || res.PingMs < a.rows[best].ping {
+								best = i
+							}
+							if good == want {
+								enough = true
+								cancel() // don't wait for dead servers to time out
+							}
+						}
+						part := float32(done) / float32(len(order))
+						if want > 0 {
+							part = max(part, float32(good)/float32(want))
+						}
+						a.power.progress(part)
+						a.status.SetText(fmt.Sprintf("%d working, %d of %d tested", good, done, len(order)))
+						a.sortView()
 					})
 				}
 			})
 		}
-		for i := range configs {
-			jobs <- i
+	feed:
+		for _, i := range order {
+			select {
+			case jobs <- i:
+			case <-ctx.Done():
+				break feed
+			}
 		}
 		close(jobs)
 		wg.Wait()
+		stopped := ctx.Err() != nil
 		cancel()
-		fyne.Do(a.testDone)
+		fyne.Do(func() {
+			a.end()
+			if stopped && !enough {
+				a.status.SetText("Stopped.")
+				return
+			}
+			next(best)
+		})
 	}()
 }
 
-func (a *App) testDone() {
-	a.busy = false
-	working, best := 0, -1
-	for i, r := range a.rows {
-		if r.ping >= 0 {
-			working++
-			if best < 0 || r.ping < a.rows[best].ping {
-				best = i
+func (a *App) onSpeedTest() {
+	target := a.selected
+	if target < 0 {
+		target = a.connected
+	}
+	if a.task != "" || target < 0 {
+		return
+	}
+	srv := a.rows[target].Server
+	_, title, _ := describe(srv)
+	title = shorten(title, 24)
+	a.begin("TESTING SPEED", nil)
+	a.status.SetText("Downloading through " + title + "…")
+	go func() {
+		mbps, _, err := core.MeasureSpeedFull(context.Background(), srv.Config, 10*time.Second)
+		fyne.Do(func() {
+			a.end()
+			if err != nil { // the detail can quote server settings
+				a.status.SetText("The speed test failed. " + title + " may be down.")
+				return
 			}
-		}
-	}
-	if best < 0 {
-		a.status.SetText("None of the servers replied. They may be down or blocked on this network.")
-	} else {
-		a.list.Select(best)
-		a.status.SetText(fmt.Sprintf("%d of %d servers work. The fastest is selected.", working, len(a.rows)))
-	}
-	a.refresh()
+			a.status.SetText(fmt.Sprintf("%s: %.1f Mbps download", title, mbps))
+		})
+	}()
 }
 
 // --- connecting -------------------------------------------------------------
 
-func (a *App) onConnect() {
-	if a.tunnel != nil {
-		a.status.SetText("Disconnected.")
-		a.restoreProxy() // replaces the status if it fails
-		a.tunnel.Close()
-		a.tunnel, a.connected = nil, -1
-		a.refresh()
-		return
-	}
-	if a.busy || a.selected < 0 {
-		return
-	}
-	target := a.selected
-	srv := a.rows[target].Server
-	a.busy = true
-	a.refresh()
-	a.status.SetText("Connecting…")
-	go func() {
-		t, err := connect(srv.Config, a.sys)
-		fyne.Do(func() {
-			a.busy = false
-			if err != nil {
-				a.status.SetText("Could not connect: " + err.Error())
-			} else {
-				a.tunnel, a.connected = t, target
-				a.status.SetText("Your internet goes through " + srv.Name + ".")
+// onPower disconnects, stops the running task, opens a file, connects to the
+// selected server, or finds the best one, whichever applies.
+func (a *App) onPower() {
+	switch {
+	case a.tunnel != nil:
+		a.disconnect()
+		a.status.SetText("Press the power button to connect.")
+	case a.task != "":
+		if a.cancel != nil {
+			a.cancel()
+		}
+	case len(a.rows) == 0:
+		a.pickFile()
+	case len(a.rows) == 1:
+		a.retries = 0
+		a.connectTo(0)
+	case a.selected >= 0:
+		a.retries = 0
+		a.connectTo(a.selected)
+	default:
+		a.retries = 4
+		a.runTest(3, func(best int) {
+			if best < 0 {
+				a.status.SetText("No server answered. They may be down, or blocked on this network.")
+				return
 			}
-			a.refresh()
+			a.connectTo(best)
+		})
+	}
+}
+
+// switchTo connects to a server from its button in the list, leaving the current
+// one first.
+func (a *App) switchTo(target int) {
+	if a.task != "" {
+		return
+	}
+	if a.tunnel != nil {
+		a.disconnect()
+	}
+	a.retries = 0 // the user chose this one
+	a.connectTo(target)
+}
+
+func (a *App) disconnect() {
+	a.restoreProxy()
+	a.tunnel.Close()
+	a.tunnel, a.connected = nil, -1
+	close(a.stopClock)
+	a.refresh()
+}
+
+func (a *App) connectTo(target int) {
+	srv := a.rows[target].Server
+	_, title, _ := describe(srv)
+	a.begin("CONNECTING", nil)
+	a.status.SetText(shorten(title, 30))
+	go func() {
+		t, err := a.start(srv.Config)
+		fyne.Do(func() {
+			if err != nil {
+				a.end()
+				a.status.SetText("Couldn't connect.")
+				a.fail(err)
+				return
+			}
+			a.tunnel, a.connected, a.selected = t, target, -1
+			a.connName, a.since = shorten(title, 24), time.Now()
+			a.runClock()
+			a.end()
+			a.verify(target, t)
+		})
+	}()
+}
+
+func (a *App) runClock() {
+	stop := make(chan struct{})
+	a.stopClock = stop
+	go func() {
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				fyne.Do(a.updateClock)
+			}
+		}
+	}()
+}
+
+// verify checks the server answers: a local proxy starts fine even when the
+// server behind it is dead. If the app chose the server, it moves on to the next
+// one by itself.
+func (a *App) verify(target int, t *core.Tunnel) {
+	a.status.SetText("Checking the connection…")
+	config, auto := a.rows[target].Config, a.retries > 0
+	go func() {
+		r := probe(context.Background(), config, testTimeout)
+		if r.Verdict != model.VerdictOK && !auto {
+			r = probe(context.Background(), config, testTimeout) // be sure before warning
+		}
+		fyne.Do(func() {
+			if a.tunnel != t {
+				return // already disconnected or switched
+			}
+			if a.task == "" {
+				a.rows[target].ping, a.rows[target].verdict = r.PingMs, r.Verdict
+				a.sortView()
+			}
+			if r.Verdict == model.VerdictOK {
+				a.retries = 0
+				a.status.SetText(fmt.Sprintf("Working, %d ms", r.PingMs))
+				return
+			}
+			if next := a.view[0]; a.retries > 0 && a.task == "" && a.rows[next].ping >= 0 {
+				a.retries--
+				a.disconnect()
+				a.connectTo(next)
+				return
+			}
+			a.status.SetText("This server isn't answering. Try another one.")
 		})
 	}()
 }
@@ -407,7 +693,8 @@ func freePortPair(start int) (int, error) {
 
 func (a *App) restoreProxy() {
 	if err := a.sys.Restore(); err != nil {
-		a.status.SetText("Could not restore your proxy settings. Turn them off in System Settings > Network > Details > Proxies.")
+		dialog.ShowInformation("Proxy settings not restored",
+			"Turn them off in System Settings > Network > Details > Proxies.", a.win)
 	}
 }
 

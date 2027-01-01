@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image/png"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"github.com/xtls/xray-core/infra/conf/serial"
 
 	"npvtopener/internal/core"
+	"npvtopener/internal/model"
 	"npvtopener/internal/npvt"
 )
 
@@ -121,12 +123,8 @@ func TestWindowHidesServerDetails(t *testing.T) {
 	a := New(test.NewApp(), t.TempDir())
 	defer a.win.Close()
 	a.load(sample(t), "sample.npvt", true)
-	if len(a.rows) != 2 || a.testBtn.Disabled() || !a.connBtn.Disabled() {
-		t.Fatalf("rows=%d test disabled=%v connect disabled=%v", len(a.rows), a.testBtn.Disabled(), a.connBtn.Disabled())
-	}
-	a.list.Select(0)
-	if a.connBtn.Disabled() {
-		t.Error("Connect should be enabled once a server is selected")
+	if len(a.rows) != 2 || !a.head.Visible() {
+		t.Fatalf("rows=%d, list header visible=%v", len(a.rows), a.head.Visible())
 	}
 	var seen []string
 	collect(a.win.Canvas().Content(), &seen)
@@ -172,7 +170,138 @@ func collect(o fyne.CanvasObject, out *[]string) {
 	}
 }
 
-// TestLook draws every state; NPVT_SHOT names a file prefix to save pictures.
+// newStubbed opens the sample file in a window whose tunnels and probes are fake.
+// pings holds the two servers' answers; a negative one means the server is dead.
+func newStubbed(t *testing.T, pings ...int64) (*App, *[]int) {
+	t.Helper()
+	a := New(test.NewApp(), t.TempDir())
+	a.load(sample(t), "friends.npvt", true)
+	which := func(config []byte) int {
+		for i, r := range a.rows {
+			if bytes.Equal(r.Config, config) {
+				return i
+			}
+		}
+		return -1
+	}
+	started := &[]int{}
+	a.start = func(c []byte) (*core.Tunnel, error) {
+		*started = append(*started, which(c))
+		return &core.Tunnel{}, nil
+	}
+	old := probe
+	probe = func(_ context.Context, c []byte, _ time.Duration) model.ProbeResult {
+		if ms := pings[which(c)]; ms >= 0 {
+			return model.ProbeResult{Verdict: model.VerdictOK, PingMs: ms}
+		}
+		return model.ProbeResult{Verdict: model.VerdictTimeout, PingMs: model.PingFailed}
+	}
+	t.Cleanup(func() {
+		fyne.DoAndWait(func() {
+			if a.tunnel != nil {
+				a.disconnect()
+			}
+		})
+		a.win.Close()
+		probe = old
+	})
+	return a, started
+}
+
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		done := false
+		fyne.DoAndWait(func() { done = ok() })
+		if done {
+			return
+		}
+	}
+	t.Fatal("timed out waiting for " + what)
+}
+
+// One press of the power button must end on the fastest server, checked.
+func TestPowerConnectsToFastest(t *testing.T) {
+	a, started := newStubbed(t, 900, 120)
+	fyne.DoAndWait(a.onPower)
+	waitFor(t, "a checked connection", func() bool { return a.status.Text == "Working, 120 ms" })
+	if len(*started) != 1 || (*started)[0] != 1 || a.connected != 1 || a.view[0] != 1 || a.state.Text != "CONNECTED" {
+		t.Errorf("started %v, connected %d, view %v, state %q", *started, a.connected, a.view, a.state.Text)
+	}
+	fyne.DoAndWait(a.onPower)
+	if a.tunnel != nil || a.connected != -1 || a.state.Text != "NOT CONNECTED" {
+		t.Errorf("after disconnecting: %v %d %q", a.tunnel, a.connected, a.state.Text)
+	}
+}
+
+func TestPowerUsesSelection(t *testing.T) {
+	a, started := newStubbed(t, 900, 120)
+	fyne.DoAndWait(func() { a.list.Select(0); a.onPower() })
+	waitFor(t, "a checked connection", func() bool { return a.status.Text == "Working, 900 ms" })
+	if (*started)[0] != 0 {
+		t.Errorf("started %v, want the selected server 0", *started)
+	}
+}
+
+// If the server the app chose dies right after connecting, it moves on by itself.
+// One the user chose is left alone, with a warning.
+func TestDeadServer(t *testing.T) {
+	a, started := newStubbed(t, -1, 150)
+	fyne.DoAndWait(func() {
+		a.rows[0].ping, a.rows[1].ping = 50, 100
+		a.retries = 4
+		a.connectTo(0)
+	})
+	waitFor(t, "the next server", func() bool { return a.status.Text == "Working, 150 ms" })
+	if len(*started) != 2 || a.connected != 1 {
+		t.Errorf("started %v, connected %d", *started, a.connected)
+	}
+	fyne.DoAndWait(func() { a.switchTo(0) })
+	waitFor(t, "the warning", func() bool { return strings.Contains(a.status.Text, "isn't answering") })
+	if a.connected != 0 {
+		t.Errorf("connected %d, want the user's choice 0", a.connected)
+	}
+}
+
+// Stopping a test must not connect, nor mark unfinished servers as failed.
+func TestStop(t *testing.T) {
+	a, started := newStubbed(t, 1, 1)
+	probe = func(ctx context.Context, _ []byte, _ time.Duration) model.ProbeResult {
+		<-ctx.Done()
+		return model.ProbeResult{Verdict: model.VerdictTimeout, PingMs: model.PingFailed}
+	}
+	fyne.DoAndWait(a.onPower)
+	if a.testBtn.text.Text != "Stop" {
+		t.Errorf("button says %q", a.testBtn.text.Text)
+	}
+	fyne.DoAndWait(a.onPower)
+	waitFor(t, "the stop", func() bool { return a.task == "" })
+	if len(*started) != 0 || a.rows[0].verdict != model.VerdictUntested || a.status.Text != "Stopped." {
+		t.Errorf("started %v, verdict %v, status %q", *started, a.rows[0].verdict, a.status.Text)
+	}
+}
+
+func TestForgetDeletesFile(t *testing.T) {
+	a, _ := newStubbed(t, 1, 1)
+	a.forget()
+	if _, err := os.Stat(filepath.Join(a.dir, savedName)); !os.IsNotExist(err) || len(a.rows) != 0 || !a.empty.Visible() {
+		t.Errorf("saved file: %v, rows %d", err, len(a.rows))
+	}
+}
+
+func TestDescribe(t *testing.T) {
+	for _, c := range [][4]string{
+		{"🇩🇪 Frankfurt 1", "🇩🇪", "Germany", "VLESS · Frankfurt 1"},
+		{"سرور من", "🌐", "سرور من", "VLESS"},
+		{"\u3164 ⚡", "🌐", "Unnamed server", "VLESS"},
+	} {
+		if flag, title, sub := describe(npvt.Server{Name: c[0], Protocol: "VLESS"}); flag != c[1] || title != c[2] || sub != c[3] {
+			t.Errorf("describe(%q) = %q, %q, %q", c[0], flag, title, sub)
+		}
+	}
+}
+
+// TestLook draws the main states; NPVT_SHOT names a file prefix to save pictures.
 func TestLook(t *testing.T) {
 	a := New(test.NewApp(), t.TempDir())
 	defer a.win.Close()
@@ -190,25 +319,13 @@ func TestLook(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	a.win.Resize(fyne.NewSize(430, 760))
 	shot("empty")
 	a.load(sample(t), "friends.npvt", true)
-	a.rows[0].ping, a.rows[0].verdict = 42, 1
-	a.rows[1].ping, a.rows[1].verdict = -1, 3
+	a.rows[0].ping, a.rows[0].verdict = 42, model.VerdictOK
+	a.rows[1].ping, a.rows[1].verdict = model.PingFailed, model.VerdictTimeout
 	a.list.Select(0)
-	a.busy = true
 	a.refresh()
-	if !a.connBtn.Disabled() || !a.testBtn.Disabled() {
-		t.Error("both buttons must be off while busy")
-	}
-	a.busy = false
-	a.tunnel, a.connected = &core.Tunnel{}, 0
-	a.status.SetText("Your internet goes through Local test server.")
-	a.refresh()
-	shot("on")
-	if a.connBtn.Disabled() || a.state.Text != "CONNECTED" {
-		t.Errorf("state %q, button disabled=%v", a.state.Text, a.connBtn.Disabled())
-	}
-	a.tunnel = nil
-	a.showAdd()
+	shot("list")
+	a.showMenu()
+	a.showAbout()
 }

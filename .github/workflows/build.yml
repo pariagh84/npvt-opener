@@ -1,0 +1,44 @@
+name: Build
+on:
+  push:
+    branches: [main, dev]
+    paths-ignore: ["**.md", "docs/**"]
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency: { group: "build-${{ github.ref }}", cancel-in-progress: true }
+jobs:
+  desktop:
+    name: ${{ matrix.system }} ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-2022, system: windows, arch: amd64 }
+          - { runner: ubuntu-22.04, system: linux, arch: amd64 }
+          - { runner: ubuntu-22.04-arm, system: linux, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    defaults: { run: { shell: bash } }
+    env: { GOTOOLCHAIN: go1.27.5 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.27.5" }
+      - if: matrix.system == 'linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy gcc libgl1-mesa-dev xorg-dev libxkbcommon-dev xvfb imagemagick xdotool policykit-1 desktop-file-utils >/dev/null
+      - if: matrix.system == 'windows'
+        run: ls "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" || choco install innosetup -y --no-progress
+      - name: Packages
+        run: bash packaging/desktop.sh ${{ matrix.system }} ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ matrix.system }}-${{ matrix.arch }}", path: build/*, retention-days: 5 }
+      - name: Tests
+        run: go vet ./... && go test ./...
+      - name: The real tunnel
+        if: "!cancelled()"
+        run: bash packaging/check.sh tunnel ${{ matrix.system }}
+      - name: The window
+        if: "!cancelled()"
+        run: bash packaging/check.sh window ${{ matrix.system }}
+      - uses: actions/upload-artifact@v4
+        if: "!cancelled()"
+        with: { name: "pictures-${{ matrix.system }}-${{ matrix.arch }}", path: pictures, retention-days: 5 }

@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -118,7 +119,34 @@ func Run() {
 	if err != nil {
 		base = os.TempDir()
 	}
-	a := New(app.NewWithID("local.npvt-opener"), filepath.Join(base, "NPVT Opener"))
+	dir := filepath.Join(base, "NPVT Opener")
+	var a *App
+	open := func(args []string) {
+		for _, p := range args {
+			if strings.EqualFold(filepath.Ext(p), ".npvt") {
+				if p, err := filepath.Abs(p); err == nil {
+					select {
+					case opened <- p:
+					default:
+					}
+				}
+			}
+		}
+	}
+	ready := make(chan struct{})
+	first, stop := single(dir, os.Args[1:], func(args []string) {
+		<-ready
+		fyne.Do(func() { a.win.Show(); a.win.RequestFocus() })
+		open(args)
+	})
+	if !first {
+		return
+	}
+	defer stop()
+	a = New(app.NewWithID("local.npvt-opener"), dir)
+	if !onMac {
+		open(os.Args[1:])
+	}
 	a.restoreProxy() // undo anything a crashed session left behind
 	a.win.SetOnClosed(a.shutdown)
 	a.fyneApp.Lifecycle().SetOnStopped(a.shutdown)
@@ -135,6 +163,7 @@ func Run() {
 		a.load(raw, "Last opened file", false)
 	}
 	a.fyneApp.Lifecycle().SetOnStarted(func() {
+		close(ready)
 		go func() {
 			for path := range opened {
 				fyne.Do(func() { a.openPath(path) })
@@ -192,10 +221,32 @@ func (a *App) build() fyne.CanvasObject {
 		nil, nil, nil, container.NewStack(a.list, a.empty)))
 }
 
+// pickFile runs the system's file window: on the Mac it belongs to the main
+// thread, elsewhere it would block the drawing there.
 func (a *App) pickFile() {
-	if p := chooseFile(); p != "" {
-		a.openPath(p)
+	if onMac {
+		if p, _ := chooseFile(); p != "" {
+			a.openPath(p)
+		}
+		return
 	}
+	go func() {
+		p, ok := chooseFile()
+		fyne.Do(func() {
+			if !ok { // this desktop has none
+				d := dialog.NewFileOpen(func(r fyne.URIReadCloser, err error) {
+					if err == nil && r != nil {
+						r.Close()
+						a.openPath(r.URI().Path())
+					}
+				}, a.win)
+				d.Resize(fyne.NewSize(430, 640))
+				d.Show()
+			} else if p != "" {
+				a.openPath(p)
+			}
+		})
+	}()
 }
 
 func (a *App) paste() { a.load([]byte(a.fyneApp.Clipboard().Content()), "Pasted config", true) }
@@ -209,22 +260,25 @@ func (a *App) showMenu() {
 	idle := a.task == ""
 	whole := item("Cover every app on this Mac", idle, a.toggleWholeMac)
 	whole.Checked = a.wholeMac()
-	menu := widget.NewPopUpMenu(fyne.NewMenu("",
+	items := []*fyne.MenuItem{
 		item("Open .npvt file…", true, a.pickFile),
 		item("Paste config from clipboard", true, a.paste),
 		fyne.NewMenuItemSeparator(),
 		item("Speed test", idle && (a.selected >= 0 || a.connected >= 0), a.onSpeedTest),
 		item("Forget this file", idle && a.tunnel == nil && len(a.rows) > 0, a.forget),
-		whole,
-		fyne.NewMenuItemSeparator(),
-		item("About", true, a.showAbout)), a.win.Canvas())
+	}
+	if onMac {
+		items = append(items, whole)
+	}
+	items = append(items, fyne.NewMenuItemSeparator(), item("About", true, a.showAbout))
+	menu := widget.NewPopUpMenu(fyne.NewMenu("", items...), a.win.Canvas())
 	pos := a.fyneApp.Driver().AbsolutePositionForObject(a.menuBtn)
 	menu.ShowAtPosition(fyne.NewPos(a.win.Canvas().Size().Width-menu.MinSize().Width-8, pos.Y+a.menuBtn.Size().Height))
 }
 
 func (a *App) showAbout() {
-	text := widget.NewLabel("Opens NPV Tunnel .npvt files on a Mac. Unofficial, and not connected to NPV Tunnel's developers.\n\n" +
-		"The person who made the file chose its servers, so only use files from people you trust. Every app on this Mac is covered, which is why macOS asks for your password. You can turn that off in the menu; then only apps that follow the Mac's proxy settings are covered.")
+	text := widget.NewLabel("Opens NPV Tunnel .npvt files. Unofficial, and not connected to NPV Tunnel's developers.\n\n" +
+		"The person who made the file chose its servers, so only use files from people you trust. " + coverNote())
 	text.Wrapping = fyne.TextWrapWord
 	link := func(text, raw string) fyne.CanvasObject {
 		u, _ := url.Parse(raw)
@@ -413,7 +467,7 @@ func (a *App) forget() {
 }
 
 func (a *App) fail(err error) {
-	msg := []rune(err.Error())
+	msg := []rune(say(err.Error()))
 	msg[0] = unicode.ToUpper(msg[0])
 	dialog.ShowInformation("Couldn't do that", string(msg)+".", a.win)
 }
@@ -599,7 +653,7 @@ func (a *App) connectTo(target int) {
 	a.begin("CONNECTING", nil)
 	a.status.SetText(shorten(title, 30))
 	if a.wholeMac() {
-		a.status.SetText("macOS may ask for your password, to cover every app.")
+		a.status.SetText(askNote())
 	}
 	go func() {
 		t, err := a.start(srv.Config)
@@ -680,7 +734,9 @@ func newMac(dir string) *fulltunnel.Tunnel {
 
 const wholeMacKey = "wholeMac"
 
-func (a *App) wholeMac() bool { return a.fyneApp.Preferences().BoolWithFallback(wholeMacKey, true) }
+func (a *App) wholeMac() bool {
+	return !onMac || a.fyneApp.Preferences().BoolWithFallback(wholeMacKey, true)
+}
 
 func (a *App) coverage() string {
 	if a.wholeMac() {

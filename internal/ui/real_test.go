@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -28,7 +29,7 @@ func TestRealWholeMac(t *testing.T) {
 	if program == "" {
 		t.Skip("needs the administrator password")
 	}
-	dir, err := os.MkdirTemp("/tmp", "np")
+	dir, err := os.MkdirTemp(map[bool]string{true: "", false: "/tmp"}[runtime.GOOS == "windows"], "np")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +80,7 @@ func TestRealWholeMac(t *testing.T) {
 	if s, err := get("https://www.cloudflare.com/cdn-cgi/trace"); err != nil || !strings.Contains(s, "loc=") {
 		t.Errorf("an ordinary program: %q, %v", s, err)
 	}
-	if out, err := exec.Command("/usr/bin/curl", "-sS", "--noproxy", "*", "-m", "8", "-o", "/dev/null", "-w", "%{http_code}", "https://www.youtube.com/").CombinedOutput(); err != nil || string(out) != "200" {
+	if out, err := exec.Command("curl", "-sS", "--noproxy", "*", "-m", "8", "-o", os.DevNull, "-w", "%{http_code}", "https://www.youtube.com/").CombinedOutput(); err != nil || string(out) != "200" {
 		t.Errorf("curl: %s, %v", out, err)
 	}
 	if ips, err := net.LookupHost("www.wikipedia.org"); err != nil || strings.HasPrefix(ips[0], "198.18.") {

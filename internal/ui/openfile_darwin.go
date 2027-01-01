@@ -67,11 +67,11 @@ func goOpenFile(path *C.char) {
 }
 
 // chooseFile shows the standard macOS file picker; "" means cancelled.
-func chooseFile() string {
+func chooseFile() (string, bool) {
 	p := C.chooseFile()
 	if p == nil {
-		return ""
+		return "", true
 	}
 	defer C.free(unsafe.Pointer(p))
-	return C.GoString(p)
+	return C.GoString(p), true
 }

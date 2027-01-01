@@ -7,7 +7,7 @@ ID=npvt-opener NAME="NPVT Opener" VERSION=1.4.0 CMD=cmd/npvt-opener REPO=npvt-op
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p build
 D="$T/$ID"; mkdir -p "$D/licenses"
-cp LICENSE "$D/licenses/LICENSE.txt"; cp LICENSE-MahsaNG_Desktop.txt "$D/licenses/"
+cp LICENSE "$D/licenses/LICENSE.txt"; cp LICENSE-MahsaNG_Desktop.txt LICENSE-WireGuard-Windows.txt "$D/licenses/"
 if [ "$SYS" = windows ]; then
   (cd "$CMD" && go run github.com/tc-hib/go-winres@v0.3.3 simply --arch "$ARCH" --icon "$(cygpath -w "$ROOT/packaging/icon.ico")" --manifest gui --product-name "$NAME" --file-description "$NAME" --product-version "$VERSION.0" --file-version "$VERSION.0" --original-filename "$ID.exe")
   CGO_ENABLED=1 go build -trimpath -ldflags "-s -w -H windowsgui -extldflags=-static" -o "$D/$ID.exe" "./$CMD"
@@ -17,7 +17,7 @@ if [ "$SYS" = windows ]; then
   (cd "$T" && 7z x -y -bso0 w.zip)
   cp "$T/wintun/bin/$ARCH/wintun.dll" "$D/"; cp "$T/wintun/LICENSE.txt" "$D/licenses/wintun.txt"
   (cd "$T" && 7z a -tzip -mx=9 -bso0 "$ROOT/build/$ID-$VERSION-windows-$ARCH-portable.zip" "$ID")
-  ISCC=$(ls "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/c/Program Files/Inno Setup 6/ISCC.exe" 2>/dev/null | head -1)
+  ISCC=$(ls "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/c/Program Files/Inno Setup 6/ISCC.exe" 2>/dev/null | head -1 || true)
   MSYS2_ARG_CONV_EXCL='*' "$ISCC" /Qp "/DName=$NAME" "/DId=$ID" "/DVersion=$VERSION" "/DAbout=$ABOUT" "/DArch=$ARCH" "/DSource=$(cygpath -w "$D")" "/DOut=$(cygpath -w "$ROOT/build")" "/DIcon=$(cygpath -w "$ROOT/packaging/icon.ico")" "/DFiles=$FILES" "$(cygpath -w packaging/windows.iss)"
 else
   CGO_ENABLED=1 go build -trimpath -ldflags "-s -w" -o "$D/$ID" "./$CMD"

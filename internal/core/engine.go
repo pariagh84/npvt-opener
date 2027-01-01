@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"npvtopener/internal/fulltunnel"
+
 	xcore "github.com/xtls/xray-core/core"
 
 	// Register all inbound/outbound protocols and transports (vmess, vless,
@@ -110,6 +112,7 @@ func buildInstance(outboundJSON []byte, fragment bool, extra map[string]any) (*x
 		"outbounds": outbounds,
 	}
 	maps.Copy(full, extra)
+	fulltunnel.Modern(full) // old settings that the core no longer reads
 	cfgBytes, err := json.Marshal(full)
 	if err != nil {
 		return nil, err
@@ -137,6 +140,7 @@ func buildFullInstance(rawConfig []byte, extra map[string]any) (*xcore.Instance,
 	}
 	delete(cfg, "inbounds") // replaced by extra (or omitted for the probe)
 	maps.Copy(cfg, extra)
+	fulltunnel.Modern(cfg)
 	keepOutside(cfg)
 	cfgBytes, err := json.Marshal(cfg)
 	if err != nil {

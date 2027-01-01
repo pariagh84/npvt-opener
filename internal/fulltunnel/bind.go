@@ -93,6 +93,7 @@ func (r Route) Dial(ctx context.Context, network, addr string) (net.Conn, error)
 // the tunnel: every outbound is tied to r, and the servers' names are looked up
 // now and written into the config.
 func (r Route) Bind(ctx context.Context, cfg map[string]any) {
+	Modern(cfg)
 	hosts := map[string]any{}
 	obs, _ := cfg["outbounds"].([]any)
 	for _, o := range obs {
@@ -188,4 +189,15 @@ func addresses(v any, list []string) []string {
 		}
 	}
 	return list
+}
+
+// HasIPv6 tells whether this device has a way to IPv6 addresses. Nothing is sent.
+func HasIPv6() bool {
+	c, err := net.Dial("udp6", "[2606:4700:4700::1111]:53")
+	if err != nil {
+		return false
+	}
+	defer c.Close()
+	a, ok := c.LocalAddr().(*net.UDPAddr)
+	return ok && a.IP.IsGlobalUnicast() && !a.IP.IsPrivate()
 }

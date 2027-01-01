@@ -32,6 +32,7 @@ It is **unofficial** and not connected to NPV Tunnel's developers.
 - **Opens files simply.** Double-click an `.npvt` file, drop it on the window, or paste a config.
 - **Connects in one press.** The power button tests the servers and connects to the fastest.
 - **Skips dead servers.** After connecting, it checks that pages really load. If the server it picked is dead, it tries the next one.
+- **Knows the newest settings.** Configs that hide the server's name with Decoy222, a split greeting or IPv6 (`dialMode` and `finalmask`) work too.
 - **Keeps the file's secrets.** You see server names, never their addresses or keys, as the file's creator intended.
 - **Covers the whole computer.** Every app goes through the connection, including games and the terminal. If the connection drops, traffic waits instead of leaking out.
 - **Cleans up after itself.** Your network settings are put back when you disconnect or quit, and after a crash.
@@ -128,7 +129,7 @@ Run the tests with `go test ./...`.
 | Folder | What it does |
 |---|---|
 | `internal/npvt` | Reads `.npvt` files and checks their expiry and locks |
-| `internal/core` | Runs [Xray-core](https://github.com/XTLS/Xray-core), which carries the traffic |
+| `internal/core` | Runs [Xray-core](https://github.com/patterniha/Xray-core), which carries the traffic |
 | `internal/fulltunnel` | Sends the traffic of every app through the connection |
 | `internal/sysproxy` | Changes the system's proxy settings and puts them back |
 | `internal/ui` | The window, built with [Fyne](https://fyne.io) |
@@ -136,6 +137,7 @@ Run the tests with `go test ./...`.
 ## Credits and license
 
 - [WireGuard for Windows](https://git.zx2c4.com/wireguard-windows): the code that stops names from being looked up outside the tunnel. MIT license. The Windows version also contains [Wintun](https://www.wintun.net), unmodified.
+- [patterniha/Xray-core](https://github.com/patterniha/Xray-core): the version of Xray-core that carries the traffic, with Decoy222. MPL-2.0, unmodified.
 - [FrontierTM/Pantegnos](https://github.com/FrontierTM/Pantegnos): the `.npvt` reader. AGPL-3.0.
 - [bhdrnmatin/MahsaNG_Desktop](https://github.com/bhdrnmatin/MahsaNG_Desktop): the connection engine is adapted from it. MIT license.
 

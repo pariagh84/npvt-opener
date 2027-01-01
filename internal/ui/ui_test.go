@@ -48,7 +48,7 @@ func startServer(t *testing.T) {
 	cfg := fmt.Sprintf(`{"log":{"loglevel":"none"},"inbounds":[
 		{"tag":"v","listen":"127.0.0.1","port":28443,"protocol":"vless","settings":{"decryption":"none","clients":[{"id":"11111111-2222-4333-8444-555555555555"}]}},
 		{"tag":"s","listen":"127.0.0.1","port":%d,"protocol":"socks","settings":{}}],
-		"outbounds":[{"protocol":"freedom"},{"tag":"hop","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":%d}]}}],
+		"outbounds":[{"protocol":"freedom"},{"tag":"hop","protocol":"socks","settings":{"address":"127.0.0.1","port":%d}}],
 		"routing":{"rules":[{"type":"field","inboundTag":["v"],"outboundTag":"hop"}]}}`, hop, hop)
 	pb, err := serial.LoadJSONConfig(strings.NewReader(cfg))
 	if err != nil {

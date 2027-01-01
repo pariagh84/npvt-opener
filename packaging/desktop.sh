@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SYS=$1 ARCH=$2 ROOT=$PWD
-ID=npvt-opener NAME="NPVT Opener" VERSION=1.4.0 CMD=cmd/npvt-opener REPO=npvt-opener FILES=1 ABOUT="Opens NPV Tunnel .npvt files and covers every app"
+ID=npvt-opener NAME="NPVT Opener" VERSION=1.5.0 CMD=cmd/npvt-opener REPO=npvt-opener FILES=1 ABOUT="Opens NPV Tunnel .npvt files and covers every app"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p build
 D="$T/$ID"; mkdir -p "$D/licenses"

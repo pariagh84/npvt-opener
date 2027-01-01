@@ -63,7 +63,7 @@ func tunConfig(name string, port int) []byte {
 		"dns":      obj{"servers": []any{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"}, "queryStrategy": "UseIPv4"},
 		"inbounds": []any{obj{"tag": "tun", "port": 0, "protocol": "tun", "settings": obj{"name": name, "mtu": 1500}}},
 		"outbounds": []any{
-			obj{"tag": "up", "protocol": "socks", "settings": obj{"servers": []any{obj{"address": "127.0.0.1", "port": port}}}},
+			obj{"tag": "up", "protocol": "socks", "settings": obj{"address": "127.0.0.1", "port": port}},
 			obj{"tag": "dns", "protocol": "dns", "settings": obj{"nonIPQuery": "reject"}}},
 		"routing": obj{"rules": []any{obj{"type": "field", "inboundTag": []string{"tun"}, "port": 53, "outboundTag": "dns"}}},
 	})

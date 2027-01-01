@@ -103,7 +103,7 @@ func New(fa fyne.App, dir string) *App {
 	fa.Settings().SetTheme(newLook())
 	setIcon(fa)
 	a.win = fa.NewWindow("NPVT Opener")
-	a.win.Resize(fyne.NewSize(440, 800))
+	a.win.Resize(fyne.NewSize(440, roomFor(800)))
 	a.win.SetContent(a.build())
 	a.win.SetOnDropped(func(_ fyne.Position, uris []fyne.URI) {
 		if len(uris) > 0 {

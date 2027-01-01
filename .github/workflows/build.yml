@@ -42,3 +42,20 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: "!cancelled()"
         with: { name: "pictures-${{ matrix.system }}-${{ matrix.arch }}", path: pictures, retention-days: 5 }
+
+  release: # puts the packages of a new version on a draft release, where a person adds the rest and publishes it
+    needs: [desktop]
+    if: github.ref_name == 'main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: "{windows,linux}-*", path: out, merge-multiple: true }
+      - run: |
+          eval "$(grep -m1 '^ID=' packaging/desktop.sh)"; T="v${VERSION%.0}"
+          old=$(gh release view "$T" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          [ "$old" = false ] && { echo "$T is already published"; exit 0; }
+          [ "$old" = none ] && gh release create "$T" --draft --target "$GITHUB_SHA" --title "$NAME $VERSION" --notes ""
+          gh release upload "$T" out/* --clobber

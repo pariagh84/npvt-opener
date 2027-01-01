@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"fmt"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -169,4 +170,45 @@ func collect(o fyne.CanvasObject, out *[]string) {
 			collect(c, out)
 		}
 	}
+}
+
+// TestLook draws every state; NPVT_SHOT names a file prefix to save pictures.
+func TestLook(t *testing.T) {
+	a := New(test.NewApp(), t.TempDir())
+	defer a.win.Close()
+	shot := func(name string) {
+		out := os.Getenv("NPVT_SHOT")
+		if out == "" {
+			return
+		}
+		f, err := os.Create(out + name + ".png")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, a.win.Canvas().Capture()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.win.Resize(fyne.NewSize(430, 760))
+	shot("empty")
+	a.load(sample(t), "friends.npvt", true)
+	a.rows[0].ping, a.rows[0].verdict = 42, 1
+	a.rows[1].ping, a.rows[1].verdict = -1, 3
+	a.list.Select(0)
+	a.busy = true
+	a.refresh()
+	if !a.connBtn.Disabled() || !a.testBtn.Disabled() {
+		t.Error("both buttons must be off while busy")
+	}
+	a.busy = false
+	a.tunnel, a.connected = &core.Tunnel{}, 0
+	a.status.SetText("Your internet goes through Local test server.")
+	a.refresh()
+	shot("on")
+	if a.connBtn.Disabled() || a.state.Text != "CONNECTED" {
+		t.Errorf("state %q, button disabled=%v", a.state.Text, a.connBtn.Disabled())
+	}
+	a.tunnel = nil
+	a.showAdd()
 }

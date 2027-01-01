@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -60,23 +61,27 @@ type App struct {
 
 	list    *widget.List
 	title   *widget.Label
+	state   *canvas.Text
 	status  *widget.Label
 	empty   fyne.CanvasObject
-	testBtn *widget.Button
-	connBtn *widget.Button
+	addBtn  *pressable
+	testBtn *textLink
+	connBtn *dial
 }
 
 // New builds the app, keeping its files in dir.
 func New(fa fyne.App, dir string) *App {
 	a := &App{fyneApp: fa, dir: dir, sys: sysproxy.New(dir), selected: -1, connected: -1}
+	fa.Settings().SetTheme(newLook())
 	a.win = fa.NewWindow("NPVT Opener")
-	a.win.Resize(fyne.NewSize(480, 600))
+	a.win.Resize(fyne.NewSize(430, 760))
 	a.win.SetContent(a.build())
 	a.win.SetOnDropped(func(_ fyne.Position, uris []fyne.URI) {
 		if len(uris) > 0 {
 			a.openPath(uris[0].Path())
 		}
 	})
+	a.status.SetText("Open an .npvt file to begin.")
 	a.refresh()
 	return a
 }
@@ -113,78 +118,82 @@ func Run() {
 }
 
 func (a *App) build() fyne.CanvasObject {
-	a.title = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	a.title.Truncation = fyne.TextTruncateEllipsis
-	openBtn := widget.NewButtonWithIcon("Open file…", theme.FolderOpenIcon(), func() {
-		if p := chooseFile(); p != "" {
-			a.openPath(p)
-		}
-	})
-	pasteBtn := widget.NewButtonWithIcon("Paste", theme.ContentPasteIcon(), func() {
-		a.load([]byte(a.fyneApp.Clipboard().Content()), "Pasted config", true)
-	})
-	top := container.NewBorder(nil, nil, nil, container.NewHBox(pasteBtn, openBtn), a.title)
+	head := container.NewVBox(
+		container.NewCenter(mono("N P V T   O P E N E R", 17, colGreen, true)),
+		container.NewCenter(mono("unofficial", 11, colMuted, false)))
+	a.addBtn = newIcon(theme.ContentAddIcon(), a.showAdd)
+	header := container.NewStack(head, container.NewHBox(layout.NewSpacer(), a.addBtn))
 
-	a.list = widget.NewList(func() int { return len(a.rows) }, rowTemplate, a.rowUpdate)
-	a.list.OnSelected = func(id widget.ListItemID) { a.selected = id; a.refresh() }
-	a.empty = container.NewCenter(widget.NewLabelWithStyle("Drop an .npvt file here\nor click Open file…",
-		fyne.TextAlignCenter, fyne.TextStyle{}))
-
-	a.testBtn = widget.NewButton("Test servers", a.onTest)
-	a.connBtn = widget.NewButton("Connect", a.onConnect)
-	a.connBtn.Importance = widget.HighImportance
+	a.connBtn = newDial(a.onConnect)
+	a.state = mono("", 15, colGreen, true)
 	a.status = widget.NewLabel("")
 	a.status.Wrapping = fyne.TextWrapWord
-	bottom := container.NewVBox(container.NewGridWithColumns(2, a.testBtn, a.connBtn), a.status)
-	return container.NewPadded(container.NewBorder(top, bottom, nil, nil, container.NewStack(a.list, a.empty)))
+	statusCard := container.NewStack(newCard(), container.New(layout.NewCustomPaddedLayout(12, 4, 8, 8),
+		container.New(layout.NewCustomPaddedVBoxLayout(0),
+			container.New(layout.NewCustomPaddedLayout(0, 0, theme.InnerPadding(), 0), a.state), a.status)))
+
+	a.title = widget.NewLabelWithStyle("No file open", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	a.title.Truncation = fyne.TextTruncateEllipsis
+	a.testBtn = newTextLink("Ping all", a.onTest)
+	listHead := container.NewBorder(nil, nil, nil, a.testBtn, a.title)
+
+	a.list = widget.NewList(func() int { return len(a.rows) }, func() fyne.CanvasObject { return newServerCard() }, a.rowUpdate)
+	a.list.HideSeparators = true
+	a.list.OnSelected = func(id widget.ListItemID) { a.selected = id; a.refresh() }
+	drop := newPressable(container.NewStack(newCard(), container.NewCenter(container.NewVBox(
+		container.NewCenter(mono("Drop an .npvt file here", 14, colText, false)),
+		container.NewCenter(mono("or click to choose one", 12, colMuted, false))))), fyne.NewSize(200, 110), a.pickFile)
+	a.empty = container.NewVBox(drop)
+
+	top := container.NewVBox(header, container.NewCenter(a.connBtn), statusCard, listHead)
+	return container.New(layout.NewCustomPaddedLayout(10, 10, 12, 12),
+		container.NewBorder(top, nil, nil, nil, container.NewStack(a.list, a.empty)))
 }
 
-func rowTemplate() fyne.CanvasObject {
-	name := widget.NewLabel("")
-	name.Truncation = fyne.TextTruncateEllipsis
-	proto := canvas.NewText("", color.NRGBA{R: 0x8a, G: 0x8a, B: 0x8f, A: 0xff})
-	proto.TextSize = 12
-	ping := canvas.NewText("", color.Black)
-	ping.TextStyle = fyne.TextStyle{Bold: true}
-	return container.NewBorder(nil, nil, nil, container.NewHBox(proto, layout.NewSpacer(), ping), name)
+func (a *App) pickFile() {
+	if p := chooseFile(); p != "" {
+		a.openPath(p)
+	}
 }
 
-var (
-	green = color.NRGBA{R: 0x1f, G: 0x9d, B: 0x55, A: 0xff}
-	red   = color.NRGBA{R: 0xd6, G: 0x45, B: 0x45, A: 0xff}
-)
+func (a *App) paste() { a.load([]byte(a.fyneApp.Clipboard().Content()), "Pasted config", true) }
+
+func (a *App) showAdd() {
+	menu := widget.NewPopUpMenu(fyne.NewMenu("",
+		fyne.NewMenuItem("Open .npvt file…", a.pickFile),
+		fyne.NewMenuItem("Paste from clipboard", a.paste)), a.win.Canvas())
+	pos := a.fyneApp.Driver().AbsolutePositionForObject(a.addBtn)
+	menu.ShowAtPosition(fyne.NewPos(pos.X+a.addBtn.Size().Width-menu.MinSize().Width, pos.Y+a.addBtn.Size().Height))
+}
 
 func (a *App) rowUpdate(id widget.ListItemID, obj fyne.CanvasObject) {
 	if id < 0 || id >= len(a.rows) {
 		return
 	}
-	r := a.rows[id]
-	c := obj.(*fyne.Container)
-	name := c.Objects[0].(*widget.Label)
-	right := c.Objects[1].(*fyne.Container)
-	proto, ping := right.Objects[0].(*canvas.Text), right.Objects[2].(*canvas.Text)
-
-	label := r.Name
-	if id == a.connected {
-		label = "● " + label
+	r, c := a.rows[id], obj.(*serverCard)
+	c.name.SetText(r.Name)
+	c.proto.Text = strings.ToLower(r.Protocol)
+	c.ping.Text, c.ping.Color = pingText(r)
+	c.card.FillColor, c.card.StrokeColor, c.card.StrokeWidth = colCard, colLine, 1
+	if id == a.selected {
+		c.card.StrokeColor, c.card.StrokeWidth = colGreen, 2
 	}
-	name.SetText(label)
-	proto.Text = r.Protocol
-	ping.Text, ping.Color = pingText(r)
-	proto.Refresh()
-	ping.Refresh()
+	if id == a.connected {
+		c.card.FillColor = colActive
+	}
+	c.Refresh()
 }
 
 func pingText(r row) (string, color.Color) {
 	switch {
 	case r.verdict == model.VerdictUntested:
-		return "", green
+		return "", colMuted
 	case r.ping >= 0:
-		return fmt.Sprintf("%d ms", r.ping), green
+		return fmt.Sprintf("Ping %dms", r.ping), colAmber
 	case r.verdict == model.VerdictProxyError:
-		return "not supported", red
+		return "not supported", colRed
 	default:
-		return "no reply", red
+		return "no reply", colRed
 	}
 }
 
@@ -195,20 +204,19 @@ func (a *App) refresh() {
 	} else {
 		a.empty.Hide()
 	}
-	enable := func(b *widget.Button, on bool) {
-		if on {
-			b.Enable()
-		} else {
-			b.Disable()
-		}
+	a.testBtn.setEnabled(len(a.rows) > 0 && !a.busy && a.tunnel == nil)
+	switch {
+	case a.tunnel != nil:
+		a.state.Text, a.state.Color = "CONNECTED", colGreen
+		a.connBtn.set(dialOn, true)
+	case a.busy:
+		a.state.Text, a.state.Color = "WORKING", colAmber
+		a.connBtn.set(dialBusy, false)
+	default:
+		a.state.Text, a.state.Color = "NOT CONNECTED", colMuted
+		a.connBtn.set(dialOff, a.selected >= 0)
 	}
-	enable(a.testBtn, len(a.rows) > 0 && !a.busy && a.tunnel == nil)
-	enable(a.connBtn, a.tunnel != nil || (a.selected >= 0 && !a.busy))
-	if a.tunnel != nil {
-		a.connBtn.SetText("Disconnect")
-	} else {
-		a.connBtn.SetText("Connect")
-	}
+	a.state.Refresh()
 	a.list.Refresh()
 }
 
@@ -246,9 +254,12 @@ func (a *App) load(raw []byte, name string, save bool) {
 	a.selected, a.connected = -1, -1
 	a.list.UnselectAll()
 	a.title.SetText(name)
-	msg := fmt.Sprintf("%d servers. Click Test servers, then pick one and Connect.", len(a.rows))
 	if len(a.rows) == 1 {
-		msg = "1 server. Select it and click Connect."
+		a.list.Select(0)
+	}
+	msg := fmt.Sprintf("%d servers. Click Ping all, then press the power button.", len(a.rows))
+	if len(a.rows) == 1 {
+		msg = "1 server. Press the power button to connect."
 	}
 	if f.Unsupported > 0 {
 		msg += fmt.Sprintf(" %d other entries (such as SSH) are not supported.", f.Unsupported)
@@ -274,7 +285,7 @@ func (a *App) onTest() {
 		a.rows[i].ping, a.rows[i].verdict = model.PingUntested, model.VerdictUntested
 	}
 	a.refresh()
-	a.status.SetText("Testing…")
+	a.status.SetText("Testing servers…")
 	configs := make([][]byte, len(a.rows))
 	for i, r := range a.rows {
 		configs[i] = r.Config
@@ -350,7 +361,7 @@ func (a *App) onConnect() {
 				a.status.SetText("Could not connect: " + err.Error())
 			} else {
 				a.tunnel, a.connected = t, target
-				a.status.SetText("Connected through " + srv.Name + ".")
+				a.status.SetText("Your internet goes through " + srv.Name + ".")
 			}
 			a.refresh()
 		})

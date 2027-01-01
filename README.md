@@ -3,7 +3,10 @@
 A Mac app that opens NPV Tunnel `.npvt` files and connects to the servers in them.
 It is unofficial and not connected to NPV Tunnel's developers.
 
-- Open a file by double-clicking it, dropping it on the window, or with **Open file…**.
+- Open a file by double-clicking it, dropping it on the window, or with the **+** button.
+- **Ping all** tests the servers. The round power button connects and disconnects.
+- The dark green look is modelled on NPV Tunnel. The icon is original, and no NPV
+  Tunnel artwork is included.
 - Connecting sets the macOS system proxy, so no admin rights are needed. Apps that
   ignore the system proxy are not covered. Your earlier settings are put back on
   disconnect, on quit, or at the next launch after a crash.

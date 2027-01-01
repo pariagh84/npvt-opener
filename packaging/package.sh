@@ -1,5 +1,5 @@
 #!/bin/bash
-# usage: package.sh <source dir> <work dir> <output dmg>
+# usage: package.sh <source dir> <work dir> <output dmg> [icon artwork]
 set -euo pipefail
 SRC=$1 WORK=$2 OUT=$3
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -10,7 +10,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$STAGE/icon.iconset"
 (cd "$SRC" && MACOSX_DEPLOYMENT_TARGET=13.0 CGO_ENABLED=1 GOARCH=arm64 GOTOOLCHAIN=go1.27.5 \
   go build -trimpath -ldflags="-s -w" -o "$APP/Contents/MacOS/npvt-opener" ./cmd/npvt-opener)
 
-xcrun swift "$HERE/icon.swift" "$STAGE/icon.png"
+xcrun swift "$HERE/icon.swift" "$STAGE/icon.png" ${4:+"$4"}
 for s in 16 32 128 256 512; do
   sips -z $s $s "$STAGE/icon.png" --out "$STAGE/icon.iconset/icon_${s}x${s}.png" >/dev/null
   sips -z $((s*2)) $((s*2)) "$STAGE/icon.png" --out "$STAGE/icon.iconset/icon_${s}x${s}@2x.png" >/dev/null
@@ -28,8 +28,8 @@ cat > "$APP/Contents/Info.plist" <<'P'
 <key>CFBundleExecutable</key><string>npvt-opener</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.0</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>1.1</string>
+<key>CFBundleVersion</key><string>2</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
 <key>NSHighResolutionCapable</key><true/>

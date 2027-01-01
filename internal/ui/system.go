@@ -1,6 +1,7 @@
 package ui
 
 import (
+	_ "embed"
 	"encoding/json"
 	"io"
 	"net"
@@ -9,7 +10,19 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	fyne "fyne.io/fyne/v2"
 )
+
+//go:embed icon.png
+var iconPNG []byte
+
+// setIcon gives the window its icon; the Mac takes it from the app itself.
+func setIcon(a fyne.App) {
+	if !onMac {
+		a.SetIcon(fyne.NewStaticResource("icon.png", iconPNG))
+	}
+}
 
 // Only the Mac app can also cover just the apps that follow the proxy settings;
 // on the other systems it is always the whole computer.

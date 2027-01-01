@@ -101,6 +101,7 @@ func New(fa fyne.App, dir string) *App {
 		return connect(config, a.sys, mac)
 	}
 	fa.Settings().SetTheme(newLook())
+	setIcon(fa)
 	a.win = fa.NewWindow("NPVT Opener")
 	a.win.Resize(fyne.NewSize(440, 800))
 	a.win.SetContent(a.build())
